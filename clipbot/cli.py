@@ -18,12 +18,14 @@ from typing import Optional
 
 from . import chatsync
 from . import compilations
+from . import editcli
 from . import manifest as manifest_module
 from . import platforms
 from . import review
 from . import youtube_auth
 from . import ytupload
 from .config import Settings, load_settings
+from .specerror import SpecError
 from .stages import analyze as analyze_stage
 from .stages import audio as audio_stage
 from .stages import chat as chat_stage
@@ -487,6 +489,19 @@ def cmd_library(args: argparse.Namespace, settings: Settings) -> int:
         print(library.ensure_layout(root))
         return 0
 
+    if action == "synth":
+        # the HUD's own sounds (counting ticks, a lock, a title slam) are made, not downloaded: CC0 by construction
+        from . import hudsounds
+
+        sfx_dir = library.ensure_layout(root) / "sfx"
+        names = hudsounds.write_library(sfx_dir)
+        index = library.scan(settings)
+        ids = {a["name"]: a["id"] for a in index.get("assets") or [] if a["kind"] == "sfx"}
+        for cid, cue in hudsounds.CUES.items():
+            print("{0:<12} {1:<26} {2}".format(cid, ids.get(cue["name"], "?"), cue["about"]))
+        print("{0} cue(s) written to {1}".format(len(names), sfx_dir))
+        return 0
+
     if action == "scan":
         index = library.scan(settings, prune=getattr(args, "prune", False))
         counts = index["counts"]
@@ -873,10 +888,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_lib_hash.add_argument("--kind", choices=sorted(("sfx", "music", "sticker",
                                                       "font")))
 
+    lib_sub.add_parser("synth", help="write the HUD's synthesised sounds (hud_contact, hud_slam, ...) into the library")
     lib_sub.add_parser("licenses", help="print where every asset came from")
     lib_sub.add_parser("presets", help="list saved effect chains")
     lib_sub.add_parser("speakers", help="list speaker profiles")
     lib_sub.add_parser("path", help="print the library folder (creating it)")
+
+    editcli.add_parsers(sub)
 
     return parser
 
@@ -892,7 +910,7 @@ def main(argv: Optional[list] = None) -> int:
     try:
         settings = load_settings(Path(args.settings) if args.settings else None)
         return args.func(args, settings)
-    except (StageError, ToolMissingError, FileNotFoundError) as exc:
+    except (StageError, ToolMissingError, FileNotFoundError, SpecError) as exc:       # a SpecError names what to fix
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:

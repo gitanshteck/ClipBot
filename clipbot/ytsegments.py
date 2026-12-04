@@ -56,7 +56,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 from urllib.parse import parse_qs, urlparse
 
 from .config import Settings
@@ -150,9 +150,10 @@ def request_size(settings: Settings) -> int:
     return max(MIN_REQUEST_SIZE, min(MAX_REQUEST_SIZE, size))
 
 
-def resolve_streams(url: str, settings: Settings, timeout: int = 180) -> Streams:
-    """One yt-dlp extraction: the direct URLs for the best progressive pair."""
-    argv = youtube_stage.base_argv(settings) + ["-J", "-f", segment_format(settings), url]
+def resolve_streams(url: str, settings: Settings, timeout: int = 180, client: Optional[str] = None) -> Streams:
+    """One yt-dlp extraction: the direct URLs for the best progressive pair. `client` picks the
+    YouTube player client for this call (None = the configured one, "" = yt-dlp's default)."""
+    argv = youtube_stage.base_argv(settings, client=client) + ["-J", "-f", segment_format(settings), url]
     try:
         proc = subprocess.run(
             argv,
@@ -224,13 +225,20 @@ def _streams_from_info(info: Dict[str, Any]) -> Streams:
     )
 
 
+# Player clients tried, after the configured one and yt-dlp's default, when a floor is set and an
+# answer is too small. Measured 2026-10-21/24 (CLAUDE.md, youtube.py): `tv`, `android_vr` and
+# `tv_simply` fail outright, so they are not here.
+FALLBACK_CLIENTS = ("web_embedded", "mweb")
+
+
 class StreamResolver(object):
     """Resolves a workspace's stream URLs lazily, once, and again when they are
     about to expire or after a rejection. One per cut/compile job."""
 
-    def __init__(self, ws: Workspace, settings: Settings):
+    def __init__(self, ws: Workspace, settings: Settings, min_height: int = 0):
         self.ws = ws
         self.settings = settings
+        self.min_height = int(min_height)
         state = ws.read_state()
         self.video_id = state.get("video_id") or ws.slug
         self.url = state.get("url")
@@ -244,7 +252,7 @@ class StreamResolver(object):
             if not self.url:
                 raise StageError("No YouTube URL recorded for workspace {0}.".format(self.ws.slug))
             log.info("Resolving YouTube stream URLs for %s", self.video_id)
-            self._streams = resolve_streams(self.url, self.settings)
+            self._streams = self._resolve()
             log.info(
                 "  format %s, %sx%s @ %s fps",
                 self._streams.format_ids,
@@ -253,6 +261,37 @@ class StreamResolver(object):
                 self._streams.fps,
             )
         return self._streams
+
+    def _resolve(self) -> Streams:
+        """One resolution - or, under a `min_height` floor, the first player client whose answer
+        meets it. YouTube's clients answer with different format lists and the same client
+        answers differently from one minute to the next: `web_embedded` offered 1080p60 for a
+        video, then only 640x360 an hour later, and the edit quietly cut a whole chapter from
+        the 360p. Under a floor that is a retry on another client, then a refusal that names
+        what each client offered - never a soft fallback."""
+        if self.min_height <= 0:
+            return resolve_streams(self.url, self.settings)
+        configured = self.settings.get("download.youtube.player_client") or ""
+        order = []  # type: List[str]
+        for c in (configured, "") + FALLBACK_CLIENTS:
+            if c not in order:
+                order.append(c)
+        offered = []  # type: List[str]
+        for client in order:
+            try:
+                s = resolve_streams(self.url, self.settings, client=client)
+            except StageError as exc:
+                offered.append("{0}: {1}".format(client or "default", str(exc).strip().splitlines()[0][:80]))
+                continue
+            if (s.height or 0) >= self.min_height:
+                if client != configured:
+                    log.info("  the %s client met the %sp floor", client or "default", self.min_height)
+                return s
+            offered.append("{0}: {1}x{2}".format(client or "default", s.width, s.height))
+        raise StageError(
+            "YouTube offered {0} no better than {1} (floor {2}p) - {3}. Not cutting it into a higher-quality "
+            "edit; try again in a few minutes, or lower edit.min_source_height (0 turns the floor off).".format(
+                self.video_id, "; ".join(offered), self.min_height, "tried " + ", ".join(c or "default" for c in order)))
 
     def tag(self) -> str:
         """Identifies what a cached segment was cut from: the video and the
@@ -293,8 +332,15 @@ def segment_argv(
     crf: int,
     size: int = DEFAULT_REQUEST_SIZE,
     audio_bitrate: str = "160k",
+    audio_args: Optional[List[str]] = None,
+    video_args: Optional[List[str]] = None,
 ):
-    """ffmpeg argv for one re-encoded segment cut straight from the stream URLs."""
+    """ffmpeg argv for one re-encoded segment cut straight from the stream URLs.
+
+    `audio_args` replaces the default AAC encode and `video_args` is appended to the
+    video encode; both default to None, which leaves the argv exactly as it was.
+    The edit engine uses them to write a near-lossless, short-GOP, lossless-audio
+    source segment it can seek into cheaply."""
     argv = [
         binary, "-hide_banner", "-nostats", "-loglevel", "error",
         "-progress", "pipe:1", "-y",
@@ -311,7 +357,11 @@ def segment_argv(
         # 10-bit VP9/AV1 sources would otherwise come out as High10 H.264,
         # which browsers and Instagram won't play.
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", audio_bitrate,
+    ]
+    if video_args:
+        argv += list(video_args)
+    argv += list(audio_args) if audio_args else ["-c:a", "aac", "-b:a", audio_bitrate]
+    argv += [
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -419,6 +469,8 @@ def fetch_segment(
     span: float = 1.0,
     log_path: Optional[Path] = None,
     label: Optional[str] = None,
+    audio_args: Optional[List[str]] = None,
+    video_args: Optional[List[str]] = None,
 ) -> None:
     """Cut `[start, end]` (seconds on the video's own clock) out of the YouTube
     video into `out_path`, re-encoded. Raises StageError on failure, leaving no
@@ -430,7 +482,8 @@ def fetch_segment(
     problem = ""
     for attempt in (1, 2):
         streams = resolver.get(refresh=(attempt == 2))
-        argv = segment_argv(binary, streams, start, end, out_path, encoder, preset, crf, size)
+        argv = segment_argv(binary, streams, start, end, out_path, encoder, preset, crf, size,
+                            audio_args=audio_args, video_args=video_args)
         try:
             run_ffmpeg(argv, end - start, progress, base, span, log_path, out_path, label=label)
         except StageError as exc:
@@ -476,3 +529,36 @@ def ffmpeg_supports_request_size(settings: Settings) -> Optional[bool]:
     except Exception:  # noqa: BLE001 - a diagnostic must never raise
         return None
     return "request_size" in (proc.stdout or "")
+
+
+def download_video_track(
+    resolver: StreamResolver,
+    out_path: Path,
+    settings: Settings,
+    progress: Progress = NULL_PROGRESS,
+    log_path: Optional[Path] = None,
+) -> Path:
+    """Copy a YouTube video's picture (no sound, no re-encode) to `out_path`.
+
+    For analysis that must read every frame - the kill-feed reader - not for
+    delivery: a 4-hour 1080p60 stream is ~6-8 GB, so the caller deletes the file
+    when it is done. The same bounded requests as `fetch_segment`, for the same
+    reason (an unbounded read of googlevideo crawls at ~31 KB/s). Written to a
+    `.part.mp4` and renamed, so an interrupted download is never mistaken for a
+    whole one.
+    """
+    binary = resolve_tool(settings.tool("ffmpeg"), FFMPEG_HINT)
+    streams = resolver.get()
+    part = out_path.with_name(out_path.stem + ".part.mp4")
+    argv = [binary, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1", "-y"]
+    argv += _input_args(streams.video_url, streams.headers, request_size(settings), 0.0)
+    argv += ["-map", "0:v:0", "-c", "copy", "-an", str(part)]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        run_ffmpeg(argv, streams.video_duration or 0.0, progress, 0.0, 1.0, log_path, part, label="video track")
+    except BaseException:
+        if part.exists():
+            part.unlink()
+        raise
+    part.replace(out_path)
+    return out_path

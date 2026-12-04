@@ -11,7 +11,7 @@ bottom.
 
 > Kept up to date by the `clipbot-docs-sync` skill at
 > `.claude/skills/clipbot-docs-sync/SKILL.md`. Last verified against the code:
-> 2026-10-12.
+> 2026-10-28.
 
 ## What this actually is, right now
 
@@ -55,6 +55,29 @@ The real state:
   user creates in Google Cloud; nothing ships with the repo. **Not built**:
   uploading clips, reels or compilations (the resumable client is generic, only
   the VOD source selection exists), editing metadata after upload, scheduling.
+- **An edit engine** (`clipbot edit ...`, `clipbot/edit*.py`, `stages/edit.py`):
+  a declarative *edit spec* -> a finished multi-source video (YouTube + Kick +
+  files) with speed ramps, camera moves, grade, callouts, transitions, music and
+  sound effects, loudness mastering, self-inspection (`edit verify`) and a
+  delivery package (`edit deliver`). It is how compilations beyond a plain concat
+  get made; `compile` stays the simple path. Documented in "The edit engine".
+- **A reaction map** (`clipbot events scan`, `stages/events.py`, `panns.py`, `audioevents.py`): a pretrained
+  audio tagger (PANNs) tags every second of a stream's audio with laughter / shouting / gunfire / music /
+  speech / silence -> `events.json`. Opt-in; needs PyTorch and a pinned 359 MB checkpoint from
+  `clipbot events fetch-model`. Measured, not assumed: gunfire checks out against the kill record,
+  laughter is a weak hint (so it is off in ranking and in analyze); see "events.py (stage 2d)".
+- **A review loop** (`clipbot edit review|versions`, the dashboard's `/edits/<name>/review`, `editreview.py`,
+  `editversions.py`, `editdiff.py`, the `clipbot-review` skill): the user watches a render, leaves timestamped
+  comments, and each comment is resolved with *what was changed and in which version it was seen*. A final
+  render archives the one before it and writes a changelog in words. See "The review loop".
+- **A kill-feed reader** (`clipbot killfeed scan`, `stages/killfeed.py`,
+  `killfeed.py`): OCRs a shooter's on-screen kill feed (Windows OCR) and writes
+  `killfeed.json`, the data source for `edittemplates.kill_montage`. Two game
+  profiles: Wardogs (the original) and `--game mw4` for Call of Duty: Modern
+  Warfare 4, which finds kills by template-matching the skull on the popup's kill
+  line at the crosshair (OCR cannot read it) and then reads what the game printed
+  for each kill (HEADSHOT KILL, ONE SHOT ONE KILL, DOUBLE KILL...) by matching
+  labelled strips; see "killfeed.py (stage 2c)".
 - Everything below reflects the code as it stands, not the README's table.
 
 The README (setup instructions, the "YouTube", "Transcription", "Analysis",
@@ -115,7 +138,12 @@ clipbot/
                      for what commands exist (run, download, chat, chat-sync,
                      audio, transcribe, analyze, transliterate, cut, reel,
                      compile, manifest, upload, youtube-auth, cleanup, info, list,
-                     library {scan,list,presets,licenses,hash,fetch,path})
+                     library {scan,list,presets,licenses,hash,fetch,synth,path},
+                     edit {new,episode,validate,inspect,render,scenes,words,captions,verify,deliver,thumbnail,list,clean,taste,
+                     versions,beats,motion {list,still},review {list,add,resolve,reopen,reply,delete,taste}},
+                     killfeed {scan,text,list}, events {fetch-model,scan,peaks,tags},
+                     moments {build,list,show,sheet,pool,coverage}) - the last four groups are registered
+                     by editcli.add_parsers(), not defined in cli.py
   __main__.py        `python -m clipbot` -> cli.main()
   config.py          Settings / load_settings() / ENV_OVERRIDES
   workspace.py        Workspace (platform / video_id / source_mode() /
@@ -155,6 +183,76 @@ clipbot/
                      build_argv() — pure math, no IO
   fxspec.py          per-clip effects schema + ffmpeg filter builders — pure
                      math, no IO
+  editspec.py        edit-engine spec: normalize()/load()/to_json(), PROFILES,
+                     OUTPUT_PRESETS, EASES - pure, SpecError on anything invalid
+  edittimeline.py    compile_timeline(spec): retiming pieces, anchors resolved
+                     to output time, events, pacing(), chapters() - pure
+  editfilters.py     every ffmpeg filtergraph fragment the edit engine emits
+                     (retime, canvas, grade, camera, overlays, assembly, mix,
+                     master) - strings only, no IO
+  editoverlay.py     callout/text/image overlays -> RGBA PNGs (Pillow)
+  editaudio.py       numpy audio analysis: peak alignment for SFX, beat grid,
+                     join-click score
+  editcut.py         pause-aware cut points and level matching from a
+                     workspace's audio.wav: find_cut(), prepare_lineup()
+  editscene.py       the scene map: find_cam_box() finds the webcam (a cyan-bordered
+                     rectangle) in a frame, spans_from_samples() turns samples into
+                     per-second spans, scan_segment()/scene_spans() read them from a
+                     cached source segment (numpy + ffmpeg)
+  editframe.py       camera moves that know the webcam: safe_camera() adjusts a
+                     clip's keys so the window always holds it, clear_of_webcam()
+                     moves an overlay off it - pure
+  editmoment.py      the moment engine: arcs_from_kills() (lead-up + kills +
+                     aftermath), score_arc(), coverage(), evidence_sheet() (a contact
+                     sheet per arc); writes <workspace>/moments.json
+  editbeats.py       named moves for a lineup: beats (freeze_zoom, replay, impact,
+                     caption_pop) as spec fragments, and transition presets (whip, glitch,
+                     zoom_through, flash, dip, crossfade) - pure
+  editmotion.py      motion graphics, the Python half: COMPS (the compositions and their default length and hit
+                     time), make_job() (a cacheable key), render_missing() (runs graphics/render.mjs under
+                     Node), render_stills(), check_ready()
+  edithud.py         the HUD look (`lineup.look == "hud"`, AFTER ACTION): builds the motion overlays and the
+                     card text from the lineup's data - pure
+  edithl.py          the `hl` look (`lineup.look == "hl"`, TECK HIGHLIGHTS): builds the motion overlays and card
+                     text for kill plates in the game's own words, chapter headers, tags and the cards - pure
+  hudsounds.py       the HUD's synthesised cues (hud_contact, hud_slam, ...), CC0 by construction; `clipbot
+                     library synth` writes them into the library
+  editdiff.py        diff_specs(old, new): what changed between two renders' specs, in words
+                     (clips added/removed/trimmed/moved, gain, captions, master...) - pure
+  editversions.py    versioned final renders: begin_final()/commit_final() archive the live
+                     final as render/v<N>/ and write versions.json + changelog.md;
+                     list_versions(), resolve_file()
+  editreview.py      timestamped comments on a render (review.json): add/resolve/reply,
+                     locate() a time in the timeline, overview() for the review page
+  editwords.py       word-level timing for the edit engine: fetch_window()/words_for()
+                     (whisper-1 on only the windows an edit uses, cached per workspace
+                     under work/_cache/edit/words/), repair(), voiced_spans(),
+                     inside_word(), word_snap(), strong_words()
+  editcaptions.py    on-screen Hinglish subtitles: generate() (one model call per clip
+                     -> chunks with a confidence), cues_from_chunks(), to_output(),
+                     ass_document() (libass karaoke); the artefact is captions.json
+  editqa.py          verify(): the checks run on a render + storyboard and
+                     loudness-plot artefacts
+  editdeliver.py     delivery package: platform variants, thumbnails, chapters,
+                     post text, manifest
+  edittemplates.py   kill_montage(): killfeed events -> a first-draft edit spec;
+                     episode(): a lineup of chapters -> a numbered roundup spec
+  edittaste.py       the user's standing editing preferences (taste.json)
+  editcli.py         the `edit`, `killfeed`, `events` and `moments` command groups
+  killfeed.py        kill-feed parsing (pure): rows, distance tags, icons; the MW4 profile's
+                     skull matcher (ncc_map, popup_runs), icon classifier and popup text
+                     reader (read_strip, read_lines, attribute_lines)
+  panns.py           the PANNs Cnn14_16k audio tagger (527 AudioSet classes): the
+                     architecture written out (no pip package), the pinned checkpoint
+                     (fetch_checkpoint / verify_checkpoint / load_model), dense
+                     per-second tagging (tag_second_grid). torch imported lazily
+  audioevents.py     the reaction map, pure: category_series() (laughter, shout,
+                     gunfire, ...), find_peaks(), build_document(), the queries
+                     (reaction_between, top_peaks, score_at)
+  data/windows_ocr.ps1  the Windows OCR driver stages/killfeed.py shells out to
+  data/mw4_skull_template.png  the skull on an MW4 kill line (16x15 px, the mean of 110 frames of the 27 Oct 2026 stream)
+  data/mw4_text.npz  ~720 labelled strips (int8 unit vectors + labels, ~200 KB) the MW4 popup text is read against
+  data/audioset_labels.csv  the 527 AudioSet class names, in the model's output order
   library.py         cross-stream asset library: scan(), asset_id(), presets,
                      speaker profiles, fetch_starter()
   speakers.py        per-workspace segment-id -> speaker-id overlay
@@ -211,6 +309,9 @@ clipbot/
     cut.py             stage 5  (ffmpeg cut, copy or re-encode)
     reel.py            stage 5b (vertical 9:16 re-encode through fx filter graph)
     compile.py         stage 5c (landscape supercut: cut + concat named ranges)
+    edit.py            stage 5d (the edit engine's renderer: spec -> mastered video)
+    killfeed.py        stage 2c (OCR a stream's kill feed -> killfeed.json)
+    events.py          stage 2d (the reaction map: tag audio.wav -> events.json)
     upload.py          stage 6a (Kick VOD -> YouTube: from disk, or relayed
                        from Kick with no download)
   server/
@@ -255,7 +356,9 @@ tests/
                                 stubbed - see the stage-by-stage section)
   test_platforms.py             URL parsing/slugs (Kick slugs pinned against the
                                 pre-YouTube implementation), Workspace platform
-                                + source_mode + source_audio_path
+                                + source_mode + source_audio_path + video_path
+  test_reel_stage.py            stages/reel.py's filtergraph-file handoff
+                                (`-/filter_complex`), incl. a real-ffmpeg render
   test_youtube.py               stages/youtube.py + ytdlp.py + the audio-stage
                                 handoff + acquire() (yt-dlp itself never run,
                                 except a real-subprocess test of the runner)
@@ -272,6 +375,30 @@ tests/
                                 "To YouTube" create-workspace path (FastAPI
                                 TestClient, no startup hooks)
   test_utils.py                 resolve_tool() incl. values that can't be paths
+  test_editspec.py ... test_editcli.py   the edit engine, one file per module -
+                                see "Testing"
+  test_editscene.py, test_editframe.py, test_edit_framing.py   the webcam scene map,
+                                the safe camera, and both through a real render
+  test_editmoment.py            arcs, ranking, coverage, build; the lineup context rule and
+                                `moment` expansion live in test_edittemplates.py
+  test_killfeed.py              kill-feed parsing rules + icon geometry, and the MW4 profile (skull
+                                matcher, popup text reader; fixtures in tests/data/mw4_strips/)
+  test_editbeats.py, test_edit_beats_render.py   beats and transitions: the fragments, the lineup wiring,
+                                and a real render (the freeze holds, a replay adds its length, a whip blurs)
+  test_editmotion.py            the `motion` overlay: spec, timing, filter graph, job key, and (with Node + Chrome +
+                                ffmpeg) a real Remotion render landing on its hit on a clip and a card
+  test_edithud.py               the HUD look: overlay builders, `episode` with `look: "hud"`, `kill_ids`, and the
+                                synthesised cues (peak where the graphic lands, deterministic, CC0 sidecar)
+  test_edithl.py                the `hl` look: the plate says what the popup said (medals ordered and capped, the
+                                weakest reads left out, no popup -> KILL / HEADSHOT KILL), plates give way to the next
+                                kill, `episode` with `look: "hl"` (header, tags, cards, sounds), the feed adapter keeps
+                                `popup` and leaves a Wardogs kill exactly as it was
+  test_editdiff.py, test_editversions.py, test_editreview.py, test_edit_review_server.py
+                                the review loop: the changelog, version archiving, comments, and the
+                                page's API and media route
+  test_panns.py, test_audioevents.py, test_events_stage.py   the reaction map: the pinned
+                                checkpoint, the architecture's shapes, categories and peaks,
+                                the stage/CLI, and how it enters moment ranking and analyze
   test_player_js.py             runs tests/js/player_adapter.test.js under Node
                                 (skipped without Node); no browser test
                                 infrastructure exists in this repo
@@ -301,6 +428,10 @@ tests/
   test_brief_soundlink.py       /api/brief/sounds/ping|status|play
 
 work/                    gitignored. Per-VOD workspaces + _cache/ + _library/
+graphics/                the motion graphics project (Remotion): src/ (Root.jsx + comps/ + parts.jsx + theme.js),
+                         public/fonts, render.mjs (the batch renderer clipbot/editmotion.py runs), package.json
+                         (versions pinned exactly); node_modules/ and out/ are gitignored
+tools/                   gitignored: the portable Node 22 that `tools.node` points at
 scripts/setup-pc2.ps1     provisioning script for a second (CUDA-capable) machine
 tools/stream-brief/       the daily stream brief's producer side: scan_library.py
                           (installed games), steam_ccu.py (Steam player counts),
@@ -333,12 +464,15 @@ Every stage function takes `(ws: Workspace, settings: Settings, force=False,
 | 1b | chat | `stages/chat.py` | `chat.json` | **Kick only** (YouTube has no chat stage yet); Kick REST API, cursor pagination; best-effort, never blocks the rest of `run` |
 | 2 | audio | `stages/audio.py` | `audio.wav` | ffmpeg `-vn`, 16kHz mono PCM; reads `source_audio.*` first (YouTube), then the VOD |
 | 2b | diarize | `stages/diarize.py` | `diarization.json` | pyannote, CPU-only here; opt-in, needs `requirements-diarize.txt` + an HF token, never part of `run` |
+| 2c | killfeed | `stages/killfeed.py` | `killfeed.json`, `killfeed_icons/` | OCRs the shooter's kill feed for one player's kills (Windows OCR); opt-in, never part of `run`. `--game wardogs` (default) or `--game mw4` (kills from the popup's skull, then the text of each kill's popup; `killfeed text` redoes only the text); `--first/--last` scan a stretch. A YouTube workspace's video track is fetched to scratch and deleted |
+| 2d | events | `stages/events.py` | `events.json` | the reaction map: PANNs Cnn14_16k tags every second of `audio.wav` (laughter, shouting, gunfire, ...) at ~100x realtime on CPU; opt-in, never part of `run`; needs `requirements-events.txt` and a 359 MB checkpoint from `clipbot events fetch-model` |
 | 3 | transcribe | `stages/transcribe.py` (dispatcher) → `stages/transcribe_openai.py` (default) or local faster-whisper | `transcript.json` | `transcribe.backend` picks OpenAI whisper-1 (default, chunked+parallel, ~$0.36/hour) or local faster-whisper `large-v3`; flags but never drops low-confidence segments either way |
 | 3c | transliterate | `stages/transliterate.py` | `captions.json` | Claude API, batched; Devanagari transcript -> Hinglish (Latin script) for caption overlays; opt-in, never part of `run` |
 | 4 | analyze | `stages/analyze.py` | `candidates.json` | Claude API against the rubric; structural validation only |
 | 5 | cut | `stages/cut.py` | `clips/*.mp4` | ffmpeg copy (default) or re-encode; writes into `clips.json[*].output`. A YouTube workspace (no video on disk) is cut straight from YouTube via `ytsegments.py`, always re-encoded |
 | 5b | reel | `stages/reel.py` | `clips/reels/*.mp4` | vertical 9:16 re-encode through the fx/chat/captions/speakers filter graph |
 | 5c | compile | `stages/compile.py` | `clips/compilations/<name>.mp4` | cuts + concatenates a named list of non-contiguous VOD ranges into one landscape supercut; opt-in, never part of `run`. YouTube segments are fetched straight from YouTube (`ytsegments.py`) |
+| 5d | edit | `stages/edit.py` | `work/_edits/<name>/render/<name>.mp4` | the edit engine: a spec of clips from any mix of sources -> retimed, framed, graded, decorated, scored, mastered. Not tied to one workspace; opt-in |
 | 6a | upload | `stages/upload.py` | a YouTube video (id in `state.json`) | **Kick-only.** From the downloaded file (resumable; session saved in state.json) or relayed straight from Kick with no disk. Opt-in, never part of `run`; default privacy `private` |
 | 6 | cleanup | `stages/download.py:delete_vod` | deletes `video.<ext>` | refuses if any approved clip/reel/compilation isn't rendered yet, unless `--force` |
 
@@ -501,7 +635,22 @@ Every stage function takes `(ws: Workspace, settings: Settings, force=False,
   separate install pointed at via `CLIPBOT_YT_DLP`, not a project Python
   upgrade. `explain_failure(text)` turns the recognisable failures (bot check,
   missing formats / JS runtime, private or members-only, unavailable) into what
-  to do, and `_run` appends it to the `StageError`.
+  to do, and `_run` appends it to the `StageError`. **Measured 2026-10-21**: after
+  a day of many `yt-dlp` resolutions the default client answered HTTP 429 and
+  "Sign in to confirm you're not a bot" (no cookies were set); with
+  `--extractor-args youtube:player_client=<x>`, `web_embedded` returned the
+  progressive 299 (1080p60 H.264) + 140 formats `ytsegments` needs, `mweb` and `ios`
+  returned fewer, `tv`, `android_vr` and `tv_simply` failed. Setting
+  `download.youtube.player_client` in a scratch settings file
+  (`clipbot --settings FILE ...`) got a 54-clip render through without touching a
+  login; `cookies_from_browser` was not used. **That answer did not hold**: on
+  2026-10-24 `web_embedded` and `mweb` offered only 640x360 for the same video while
+  yt-dlp's default client offered 1080p60 again, and an episode rendered through the
+  scratch file cut its whole third chapter from 360p (sharpness 2.8 against 7.1). A
+  client is a per-minute answer, not a setting to rely on: `StreamResolver(min_height=)`
+  - the edit engine passes `edit.min_source_height`, 720 - tries the configured client,
+  the default, `web_embedded` and `mweb` in that order and refuses, naming each client's
+  offer, when none meets the floor; cut/compile keep `min_height=0` (no floor).
 - `list_channel_streams(handle, settings, limit=20, timeout=120)`: `yt-dlp
   --flat-playlist -J https://www.youtube.com/@<handle>/streams` (no API key,
   no quota; handle validated against `^[A-Za-z0-9._-]{1,60}$`).
@@ -998,10 +1147,13 @@ Every stage function takes `(ws: Workspace, settings: Settings, force=False,
   (`cut.py`'s hand-listed fingerprint, by contrast, does not.)
 - `_maybe_script_filter`: if `-filter_complex` exceeds
   `FILTER_SCRIPT_THRESHOLD = 8000` chars, writes it to
-  `logs/fx-<clip_id>.filter` and uses `-filter_complex_script` instead —
-  Windows caps command lines at 32767 chars, and a dozen effects with long
-  asset paths can approach it. The filter graph's own hash still feeds the
-  fingerprint, so a stable filename doesn't defeat cache invalidation.
+  `logs/fx-<clip_id>.filter` and passes `-/filter_complex <file>` instead
+  (`-filter_complex_script` was removed in ffmpeg 8, the vendored build, and
+  `-/filter_complex` is its replacement) — Windows caps command lines at 32767 chars, and a dozen
+  effects with long asset paths can approach it. The filter graph's own hash
+  still feeds the fingerprint, so a stable filename doesn't defeat cache
+  invalidation. Covered by `tests/test_reel_stage.py`, which renders a real
+  reel through the file path.
 - `reel_output`: `{file, bytes, duration (fx-adjusted — accounts for freeze
   hold / speed change), width, height, preset, upscale: {game, cam},
   source: "vod", rendered_at, fingerprint}`.
@@ -1175,6 +1327,300 @@ Every stage function takes `(ws: Workspace, settings: Settings, force=False,
   differs from the page's own gets a "from `<slug>`" badge in the segment
   list and its ✎ edit button disabled (tooltip points at the CLI) — ✕
   remove, Save, and Render all still work on the full mixed list.
+
+### killfeed.py (stage 2c)
+
+- `scan_killfeed(ws, settings, player=None, video=None, force=False,
+  keep_video=False, progress=NULL_PROGRESS, game=None, first=None, last=None,
+  text=True) -> Path` writes `killfeed.json` and
+  `killfeed_icons/kNNN.png` into the workspace; `load(ws)` reads it back.
+  Settings: `killfeed.player/fps/scale/crop/chunk_seconds/game` (`crop` is `W:H:X:Y`
+  in a 1280x720 frame; the default `620:230:0:440` is Wardogs' feed). `game`
+  (`killfeed.game`, `--game`; `GAMES = ("wardogs", "mw4")`) picks the profile: everything
+  below up to "Limits" is **wardogs**, unchanged by the second profile (its tests and
+  filter strings were not touched); "MW4" below is the other. `first`/`last` scan only
+  a stretch of video seconds (`doc["window"]`; `_chunks(duration, size, start)`).
+- Method: decode every frame at `killfeed.fps` (1/s), crop the feed, upscale
+  3x, OCR with the built-in **Windows OCR** (`data/windows_ocr.ps1` via
+  PowerShell + WinRT - no install, nothing leaves the machine; isolated in
+  `_ocr_dir` so another backend is one function), then `killfeed.observe()` ->
+  `group_runs()` -> events. A YouTube workspace has no video on disk, so the
+  picture track is copied to scratch (`ytsegments.download_video_track`) and
+  deleted afterwards unless `keep_video`. Dense decode, not keyframe seeking:
+  YouTube keyframes are ~6 s apart and a feed row can come and go between two.
+- **The feed row is `[killer][weapon icon][skull][N m] victim`.** Only rows that
+  involve the local player carry the distance tag. The player's name in the
+  *killer* position (x <= `LEFT_MARGIN`=260 at 3x) is a kill; the name after the
+  tag is a death and is skipped. A distance is read as the **mode** across the
+  frames a row is on screen (OCR misreads the `[` as a leading `1`, so
+  `drop_prefixed_twins` removes `110` sitting beside a better-supported `10`).
+  Name matching (`make_matcher`) accepts one edit (a dissolved first/last letter
+  included); names under 4 letters match exactly.
+- `killfeed.json`: `{schema, player, video, fps, crop, scale, duration, frames,
+  scanned_at, kills, nades, headshots, events[]}`; an event is `{id, t, first,
+  last, dist_m, n_obs, victim_raw, victim, weapon (gun|grenade|other|unknown),
+  headshot, through_cover, strength, blobs, icon}`. `t` is video seconds, half a
+  frame before the row first appeared. The icon crop stops at the last modifier
+  icon (`icon_extent`) so the distance digits never leak into a callout.
+- **The `KILL CONFIRMED` popup** (`killfeed.parse_confirm` / `group_confirms` /
+  `merge_confirms`, `killfeed.confirm`, default on): the game draws `+$2,750  KILL
+  CONFIRMED  250XP` at the crosshair on every kill the player makes, centre of the screen,
+  for ~4 s, and no stream layout covers the centre - so it is the *record* of a kill
+  where the feed is its *detail*. A second crop (`killfeed.confirm_crop`, `X:Y:W:H` as
+  fractions of the frame, so any resolution) is cut from the same ffmpeg pass and OCR'd;
+  `CONFIRMED` (read as `ONFJRMEO`, `CONFIRMEO`: fuzzy, ratio >= 0.68) plus `KILL` or an
+  `NNN XP` tag is a sighting (a shop saying "Confirm purchase $500" is not), sightings
+  within 3.5 s are one popup (it flickers: read on 3 frames of 4), and a feed event inside or
+  within 2.5 s of a popup is `confirmed` (`source: "both"`), a feed event with none stays
+  `"feed"`, and a popup with no feed event becomes a new event `c001`...: `source:
+  "confirm"`, `weapon: "unknown"`, `dist_m: None`, no icon - a kill a webcam hid. New
+  top-level keys: `confirm_crop`, `confirm_sightings`, `feed_only`, `confirm_only`, `both`
+  (their absence = scanned before the popup pass existed: `moments coverage` says "rescan").
+  Verified on a real clip: a 238 m kill read by both. The Kick layout of 11 and 15
+  September has the webcam over the feed, which is what this exists for.
+- **Limits, by design:** a stream whose webcam/overlay covers the feed yields no *detail*
+  (distance, weapon, victim) - only the popup's kill. A stream where neither is readable
+  reports "no kills", which means "unreadable". Victim names in other scripts come back
+  empty (`readable_name`). The feed crop is calibrated on 1280x720 Wardogs footage (it
+  happens to cover the feed at 1080p too); the popup crop is fractional.
+
+#### MW4 profile (`--game mw4`, Call of Duty: Modern Warfare 4)
+
+Measured on the 2026-10-27 Kick stream (1280x720, 60 fps, the game full-screen under the
+stream's overlay: webcam top-right, chat bottom-right). Everything is fractions of the
+frame against a 1280x720 reference (`MW4_REF`), so another resolution of the same layout
+crops the same.
+
+- **The feed** is at the left edge (`MW4_FEED_CROP` = x 0-0.31, y 0.40-0.66), newest row
+  at the bottom: `[killer] [weapon icon] [skull on a headshot] [victim]`. **No distance
+  tag.** Names are coloured by side: the player's own yellow, teammates teal, enemies red;
+  red is below what Windows OCR reads, so `victim` is almost always `''`. The name in the
+  killer position is read on about 2 frames in 5 and a row stays up ~4 s, so it is only
+  the *detail*: `observe(..., bare=True)` takes a row on the name alone, `_icon_crop(..,
+  mw4=True)` cuts kx+25..kx+275 (the skull included), `icon_blobs(thresh=150)` and
+  `classify_icons_mw4` read it: `gun` (a long thin icon) or `other` - **never `grenade`**
+  (no grenade kill has been seen to measure one by; a wrong one would earn the nade
+  slow-mo) - and `headshot` from a skull blob after it.
+- **The popup is the record.** Every kill adds a line to a stack at the crosshair, `100 XP
+  <skull>KILL`: the line **with a skull is the kill**; its text is the kind (`KILL`,
+  `MELEE KILL`, `HEADSHOT KILL`); medal lines stack under it (`ONE SHOT, ONE KILL`, `QUICK
+  SCOPE`, ...) and scroll away over ~3 s; the multi-kill banner (`DOUBLE KILL`) arrives
+  ~3 s *after* its kills, alone, with no skull. Windows OCR cannot read this font at any
+  scale or preprocessing (tried raw, line by line, thresholded, inverted, colour-masked),
+  so it is found by **template matching**: `skull_template()` (`data/mw4_skull_template.png`,
+  16x15, the mean of 110 frames) in the column `MW4_SKULL_REGION` (x 752-776, y 296-372 of
+  720p; the skull is at one fixed x whatever the text), at `killfeed.mw4.popup_fps` (6)
+  frames a second, decoded in the same ffmpeg pass as the feed (`-f rawvideo`, 24x76 gray).
+  `ncc_map`/`ncc_best` is normalised cross-correlation done with FFTs and box sums (the
+  window moves, ~58 000 frames a stream); `skull_hits` = one skull per 12 px band;
+  `popup_frames` -> `popup_runs`: frames with a skull within 0.5 s are one popup (3+
+  frames), and a skull *count* that rises and stays risen for two frames is another kill
+  on the stack (each gets its own run). A run is `sure` with 3+ frames scoring >= 0.8
+  (`MW4_POPUP_STRONG`); an unsure run (blank scenery and objective rings match to ~0.75 on
+  a frame or two) stands only if a feed row falls within `CONFIRM_MATCH` of it, else
+  `popup_unsure_dropped` counts it. `merge_confirms(..., prefer_popup_time=True)` joins
+  feed and popup (nearest run, a free one first) and takes `t` from the popup.
+- **Why the skull and not the word KILL** (the first version, wrong): every medal line
+  contains the word (`ONE SHOT, ONE KILL`, `BUZZKILL`, `DOUBLE KILL`), so a banner standing
+  alone counted as a kill: 16 candidates in a match whose scoreboard credits 10 kills (6
+  false). With the skull the same match gives exactly 10, all 10 checked against frames; a
+  second match credits 23 and the file has 23, and the mid-match board's 9 matched too.
+  Kills made as the player dies (a trade) can show no popup: their feed row is then the
+  record (`source: "feed"`).
+- **`killfeed.json` for mw4** adds `game`, `popup_fps`, `popup_threshold`, `popup_frames`,
+  `popup_unsure_dropped`, `popup_text` and the same `confirm_*`/`feed_only`/`confirm_only`/
+  `both` counters; events are `source: both | confirm | feed`, `confirm` ones having no
+  weapon/icon (the feed row was not read) and ids `c001`..., feed ones `k001`....
+  First stream: 239 kills (122 `both`, 117 `confirm`, 94 unsure runs dropped), 62 flagged
+  headshots (57 by the popup's text), a kind read for 211 and no text at all for 10.
+- **What the stack says** (`read_popup_text(ws, settings, video=None)`, `clipbot killfeed
+  text`, run at the end of a scan unless `--no-text`; ~1 min for 240 kills, no rescan):
+  `_read_popup_text` decodes each kill's window (t-0.1 .. +5.6 s, 6 fps, the 160x90 block
+  `MW4_TEXT_BLOCK`), `read_lines` finds the line grid (the skull's y modulo 18) and reads
+  each 16x132 strip with `read_strip`: high-passed, cut to its ink (left-aligned, ends at a 12-column
+  gap so the HUD to the right is not part of it), a 12x100 unit vector, nearest of ~720
+  labelled seeds (`data/mw4_text.npz`, int8, ~200 KB; ~140 are junk - names, scenery - so a
+  strip is only believed when a phrase is its nearest neighbour). Accepted at cosine >= 0.70
+  and a margin of 0.03 over the best other phrase or junk (`OFFENSE`/`DEFENSE` are
+  `TEXT_CONFUSABLE`: not rivals). Leave-one-kill-out over the labelled strips: 93% read,
+  99.5% of those right. The skull's own line is read from the three kind phrases only
+  (`only=KIND_PHRASES`, cosine >= 0.45, no margin) and no other line may be one of them.
+  `merge_instances` makes one instance per line across overlapping windows;
+  `attribute_lines` puts each on a kill: a kind line on the nearest kill within 1.2 s, anything
+  else on the latest kill that began at or before it (up to 6 s: medals trail 0.2-1.5 s, the
+  banner ~3 s). `event["popup"] = {kind, medals, situations, objective, multi, support,
+  lines[{text, first, n}]}`; categories are `MW4_PHRASES`. A kill whose text says `HEADSHOT
+  KILL` gets `headshot: true` (the popup is read more often than the feed's skull; of the 33
+  events with both, 29 agreed).
+- **The vocabulary is what the game printed on that stream**, not a list from the game's files
+  (a web search found no MW4 medal list four days after release; the other Modern Warfare
+  games' lists did not help either): `KILL`, `HEADSHOT KILL`, `MELEE KILL`; `DOUBLE KILL`,
+  `TRIPLE KILL`; `ONE SHOT, ONE KILL`, `QUICK SCOPE`, `LONGSHOT`, `POINT BLANK`, `WALL BANG`,
+  `LOW BLOW`, `BACKFIRE`, `BLOODTHIRSTY`, `GROUNDED`; `SURVIVOR`, `REVENGE`, `AVENGER`, `SAVIOR`,
+  `KINGSLAYER`, `BUZZKILL`, `SCRAPPED`, `TRADE`; `OFFENSE`, `DEFENSE`, `CAPTURE KILL`; `ASSIST`,
+  `UAV REVEAL ASSIST`, `TROPHY SYSTEM INTERCEPT`. The names are the game's; what each one
+  *means* was not checked (a few are older Call of Duty medals: `AVENGER`, `SAVIOR`,
+  `BUZZKILL`). **A phrase that is not in the seed file reads as nothing or as its nearest
+  look-alike** (a `CAPTURE ASSIST` was once read as `CAPTURE KILL`); `OFFENSE` vs `DEFENSE`
+  is ~85% right. To add a phrase: cut strips with `read_lines`' own slots, cluster them
+  (cosine on `strip_vector`), name the clusters by reading them, rebuild the npz (unit vectors,
+  int8 with one scale, <= 28 per phrase by farthest-point). No builder script is committed.
+- **Not read:** the XP figure (100/130/220...: the streak bonus), the streak counter
+  (`1ST KILL`), the death card (`KILLED BY`), the scoreboard (kills per match - the
+  ground truth the counts were checked against, read by hand), and the weapon beyond
+  gun/other. `edittemplates.kill_score`/`_label` and `editmoment.score_arc` do not read
+  `popup` yet.
+
+### events.py (stage 2d: the reaction map)
+
+- `scan_events(ws, settings, force=False, first=None, last=None, progress=NULL_PROGRESS) -> Path`
+  tags every second of `audio.wav` with the PANNs `Cnn14_16k` model (`panns.py`) and writes
+  `events.json` (`audioevents.build_document`): `{schema, workspace, model: {name, md5}, window, duration,
+  first, seconds, thresholds, categories: {name: [0-100 per second]}, peaks: {name: [{start, end, t, p,
+  mean}]}, scanned_at, scan_seconds, realtime_factor}`. Categories (`panns.CATEGORIES`, AudioSet class
+  indices, a second's score is the highest probability of the category's classes): `speech`,
+  `laughter` (Laughter, Giggle, Belly laugh, Chuckle), `shout` (Shout, Yell, Screaming), `gunfire`
+  (Gunshot, Machine gun, Fusillade), `explosion`, `cheer`, `music`, `silence`. A peak is a run at or
+  above the category's threshold (`DEFAULT_THRESHOLDS`) joined across <= 2 quiet seconds. `first`/`last`
+  scan only a stretch (`events.json` says where it starts; all queries take stream seconds).
+  Opt-in, never part of `run`: needs PyTorch >= 2.5 (`requirements-events.txt`) and the checkpoint.
+- **The checkpoint is third-party and treated so.** `Cnn14_16k_mAP=0.438.pth` (PANNs authors, Zenodo
+  record 3987831, CC BY 4.0, 358,668,570 bytes, MD5 `362fc5ff...2d` pinned in `panns.py`) is fetched only by
+  `clipbot events fetch-model`: host allow-listed (also after redirects), written as `.part`, renamed once
+  its MD5 matches the record, deleted if not; `verify_checkpoint` re-checks it before every load (a sidecar
+  `.verified` remembers a pass for that size and mtime). It is loaded `weights_only=True` with an
+  allow-list of exactly the globals its pickle names (read with `pickletools`, nothing executed):
+  OrderedDict, torch's tensor rebuild and storages, and - for one numpy array of training-sampler indices
+  (`indexes_per_class`, 937,432 int64) - `numpy.ndarray`/`dtype`/`_reconstruct`/int64's dtype class/
+  `_codecs.encode`. The file is torch's legacy pickle format, which `get_unsafe_globals_in_checkpoint`
+  cannot read. The architecture is written out in `panns.py` rather than pip-installed (the pip package
+  would run someone else's setup code to save ~80 lines).
+- **16 kHz variant, not 32 kHz**: `audio.wav` is 16 kHz mono, so there is no resampling and no band the
+  model expects that the file lacks (and it scores slightly higher, mAP 0.438 vs 0.431). `torch.stft`
+  replaces the checkpoint's `spectrogram_extractor.*` conv weights; the mel filterbank is the checkpoint's
+  own `logmel_extractor.melW`.
+- **Dense tagging**: the network ends in a global max+mean pool over time, so one pass answers one window.
+  `tag_second_grid` runs the conv trunk once per minute (`CHUNK_SECONDS`, `MARGIN_SECONDS`=2 of context
+  either side) and pools the trunk's 0.32 s frames over the 2 s around each second before the two linear
+  layers. Against real per-window inference on real audio the category scores differ by a median 0.000
+  (90th percentile 0.024). Measured speed on this CPU: 90-100x realtime (a 7 h stream in 4.4 min).
+- **What it was measured against, and the verdict** (`clipbot events check`; `docs/edit-enhancements-plan.md`
+  0.8): *gunfire* against the kill record, AUC 0.74 (58% of kills >= 0.25, 20% of random moments) -
+  usable as "there is shooting"; *laughter* against the chat's own laugh emotes on five Kick streams, AUC
+  0.49-0.73 (mean 0.62; loudness 0.54), top-20 peaks followed by chat laughing 7% of the time against 3%
+  at random - a weak hint, not a way to find funny moments; *shout* is almost never detected. Hence
+  `moments.voice_weight` (0) and `analyze.signals.events` (false) are off. A score is a probability from
+  a model trained on ten-second YouTube clips, not a measurement of Hinglish commentary over a game mix.
+- **Consumers** (all opt-in, all read `events.json` if it exists): `editmoment.score_arc` adds a `voice` part
+  (`moments.voice_weight` x the strongest laughter/shout probability in the arc; absent, not zero, when the
+  stream has no map or the weight is 0); `moments show` prints the arc's strongest reaction; `highlights.
+  event_moments` adds `(laughter, 0.8)` / `(shouting, 0.6)` tags to the transcript sent to `analyze`;
+  `clipbot events peaks` lists a category's strongest peaks with the transcript nearby.
+
+### The review loop (editversions.py, editdiff.py, editreview.py)
+
+- **Versions.** A *final* render (`render_edit(preview=False)`) calls `editversions.begin_final` before it overwrites
+  the spec record (it needs the spec the live final was rendered from), muxes to `<name>.part.mp4`, and only then
+  `commit_final`: the live `<name>.mp4` moves to `render/v<N>/<name>.v<N>.mp4` with its spec, timeline and (copies of)
+  `lineup.json`/`captions.json`, the part becomes the live final, `versions.json` gets `{n, rendered_at, duration,
+  bytes, from, summary, changes}` and `changelog.md` is rewritten newest first. **A render that fails leaves the live
+  final and the archive as they were** (tested). Previews are never versioned. The live final's number is
+  `versions.json["current"]`, or `max(archived) + 1` for an edit archived by hand before this existed (Mish Mash #1:
+  v1, v2, v4 by hand, live v5); a taken archive number is skipped, never overwritten. `report["version"]` and
+  `report["changes"]` carry the result to the CLI.
+- **The changelog is in words** (`editdiff.diff_specs(old, new)`): clips by id (so a reorder is not "everything
+  changed"; moves are the minimum outside the longest run that kept its order), trims as `in 10 -> 9.5 s, clip
+  0.5 s longer`, gain, captions on/off, camera/effects/marker counts, overlay text, transitions, and the globals
+  (profile, output, master, captions block, music/sfx tracks); under 0.02 s is rounding, not an edit; capped at 60
+  lines. `edit versions NAME [--changes N]` lists what can be played.
+- **Comments** (`review.json`, `editreview.py`): `{id, t, on, clip, offset, chapter, kind, text, status, reply,
+  done: {at, in, how}}`. `t` is a second of the render named by `on` (`preview`, `final` or `v<N>`); `clip` and
+  `offset` are what `locate()` found in *that render's timeline* when the comment was made, and are what to
+  follow after the edit changes - a second moves between versions, a clip does not. `kind`: `change` (do it),
+  `taste` (a rule: `edit review NAME taste ID` -> `edittaste.add`, `said` = their words), `question` (answer in
+  `reply`), `note`. `status`: `open`, `done`, `wontfix`; resolving records *how* and *in which version*, so
+  "resolved" names something that can be looked at. The dashboard page and `edit review ...` read and write the
+  same file; `cli.main` turns a `SpecError` (an unknown id, a bad time) into a message and exit code 1.
+- **The review page opens on the render that is newest** (`editreview.overview`): the preview or the live final,
+  whichever was rendered last, and the preview on a tie. It used to open on the preview whenever one existed, which
+  after a final left the user watching a stale 540p render with its old verify flags on it (found when the page was
+  opened on AFTER ACTION #1's final); `?which=` still asks for any version.
+- **Taste is read by the author, not the renderer**: `edit new` and `edit episode` print the active rules
+  (`_print_taste`) so whoever writes the spec applies them by hand. The `clipbot-review` skill
+  (`.claude/skills/clipbot-review/`) is the procedure for turning comments into spec changes: follow the clip and
+  offset, make the smallest change, re-render, *look*, then resolve.
+
+### edit.py (stage 5d)
+
+See "The edit engine" for the model; this is the IO. `render_edit(spec,
+settings, preview=False, force=False, progress=NULL_PROGRESS, master=True) ->
+report` where `spec` is a path or a dict and `report` carries `output`,
+`duration`, `frames`, `clips`, `xfade`, `measured_input`, `pacing`, `warnings`,
+`render_seconds`, `cache`, `motion` (`{graphics, drawn}`). Phases: prepare (open + probe every source) ->
+segments -> framing -> captions -> motion -> clips -> assemble -> mix -> master -> mux.
+
+- **Framing** (`edit.safe_framing`, default on): for every clip that zooms or carries an
+  overlay, `editscene.scene_spans` reads the webcam box from the clip's cached segment (4
+  samples a second, plus frame-accurate refinement wherever two neighbours disagree; cached
+  in `work/_cache/edit/scenes/`), `map_to_clip` puts the spans on the clip's own output clock
+  through its retiming, and the result is stored as `entry["scene"]` (it is in the render's
+  `*.timeline.json`, which is how `verify` and `edit scenes` find it). `editframe.safe_camera`
+  then rewrites `entry["camera"]` so the visible window always contains the box, and
+  `clear_of_webcam` moves any overlay that would sit on it (sideways, else up or down; recorded
+  in `entry["moved_overlays"]`, which is part of the clip fingerprint). A scan failure is a
+  warning, not an error: the clip renders with its camera as authored.
+- **Captions** (spec has a `captions` block with `enabled`): for each clip with cues in the
+  author's `captions.json` (and not `captions: false`, and without a `kill` marker unless
+  `captions: true`), the cues are put on the clip's output clock (`editcaptions.to_output`) and
+  one `.ass` per clip is written to `cache/<final|preview>/filters/<id>.ass`; `entry["caption_ass"]`,
+  `["caption_fonts"]` and `["captions"]` (also in the timeline, which `verify` reads) carry it
+  to `editfilters.captions_chain`. The brand font comes from `_caption_font()`. A missing
+  `captions.json` is a warning naming the two commands to run, not an error.
+
+- **Segments**: each clip's `[in - pad, out + pad]` (`edit.segment_pad`, 0.6 s)
+  is cut once into `work/_cache/edit/seg/<sha>.mp4` - x264 veryfast crf 12,
+  **GOP 15** (`SEGMENT_GOP`), ALAC audio - keyed by the source's tag, the range
+  and the GOP, so edits share them. From YouTube it is
+  `ytsegments.fetch_segment(..., audio_args=, video_args=)`; from a file one
+  ffmpeg cut. The short GOP is what makes the per-piece `-ss` seeks cheap.
+- **Clips**: one ffmpeg per clip -> `cache/<final|preview>/clips/<id>-<fp>.mp4`
+  (video only) + `.wav` (PCM), named by a fingerprint of everything that shapes
+  them (`_clip_fingerprint`), so changing one clip re-encodes only that clip and
+  its neighbours' transition edges. Written as `.part.*` and renamed.
+- **Assemble**: all joins are cuts -> `ffconcat` + `-c copy` (no second encode,
+  clips encoded at *final* quality); any xfade -> a filter graph, clips encoded
+  at the *intermediate* tier (veryfast crf 14) and the assembler makes the final.
+  Preview tier is `ultrafast`; `preview_output()` is the same frame shape at
+  shorter side 540 (never larger than the final), <=30 fps.
+- **Master**: music/SFX mixed (`mix_graph`: beds sidechain-ducked by the game
+  audio, `amix normalize=0`), then, when `master.glue`, a gentle compressor
+  (`editfilters.GLUE_FILTER`, `audio_glue.wav`), then `measure_loudness` (loudnorm pass 1) and a
+  second, **linear** loudnorm pass + `alimiter` + AAC once; the picture is
+  `-c copy` muxed beside it, so an audio change never costs a video generation;
+  `mux_argv` cuts both streams to the planned length with `-t` because AAC pads to
+  whole 1024-sample frames behind a 2048-sample priming delay and left alone the
+  sound ran 40-90 ms past the picture (87 ms on a 607 s 60 fps episode, against the
+  verifier's 1.5-frame = 25 ms limit; `test_sound_never_runs_past_the_picture_at_60_fps`
+  fails without the `-t`).
+  The limiter ceiling is `true_peak_db - 0.7` (`LIMITER_MARGIN_DB`) so the AAC
+  encode stays under the ceiling; a peaky mix lands up to ~1.5 LU under the
+  target (the verifier passes within 1.5).
+- Everything uses `-/filter_complex <file>`: **`-filter_complex_script` was
+  removed in ffmpeg 8** and a 40-piece graph is far over any argv limit.
+- Layout of `work/_edits/<name>/`: `spec.json` (the author's - **a render never
+  overwrites it**; `edit new --force` keeps the old as `spec.previous.json`),
+  `facts.json` (player, game and the kills/nades/longest distance the edit *contains* - not the input count - for `deliver`'s titles; an episode's holds its own `titles`, `fact_lines`, `credits`, `hashtags` and `notes` instead), `lineup.json` + `cuts.json` (an episode: the lineup *after* `edit episode` snapped its cuts, and where each one moved), `words.json` (every clip's words, from `edit words`; read by `verify`), `captions.json` (the author's subtitles, from `edit captions`), `review.json` (the user's comments), `versions.json` + `changelog.md` (final renders, see "The review loop"), `render/v<N>/` (archived finals), `render/<name>.mp4`,
+  `render/<name>.preview.mp4`, `render/<name>.<final|preview>.spec.json` (what that
+  render used - a preview's 540p output block lives here, not in spec.json) and
+  `.timeline.json`, `verify/<final|preview>/`, `deliver/`, `cache/`. Underscore-
+  prefixed `_edits` so the dashboard's workspace list and slug validator ignore it.
+- A source is `{"workspace": slug}` (video on disk, else a YouTube workspace) or
+  `{"file": abs path}`. `Workspace.video_path()` skips everything named
+  `source_audio.*` (YouTube's audio-only download, which is a `.webm`/`.mp4`, plus
+  yt-dlp's `source_audio.f251.webm` fragments), so a YouTube workspace that still
+  has it reads as `embed`, not `local`, and `compile`/`cut` route to
+  `ytsegments`. Kept in `workspace.py` as `_is_source_audio_artifact`; a
+  recorded `video_file` pointing at one is ignored too.
 
 ### upload.py (stage 6a: a Kick VOD -> YouTube)
 
@@ -1546,6 +1992,411 @@ error message instead of a silent no-op or a 500.
 - `escape_path`/`escape_text` are the only two escaping functions, used
   respectively for `drawtext`'s `fontfile=` and literal drawn text.
 
+## The edit engine (clipbot/edit*.py, stages/edit.py)
+
+A *spec* (`editspec.py`) says what the video is; `edittimeline.compile_timeline`
+works out when everything happens; `editfilters.py` writes the ffmpeg graphs;
+`stages/edit.py` runs them. Same split as `reelspec`/`reel.py`, same reason: the
+CLI validates and the renderer builds through ONE implementation.
+
+**The invariant that matters: positions are *source seconds*, durations are
+*output seconds*.** A clip's `in`/`out`, a speed key's `at`, a camera key, an
+overlay's `at`, a marker, an fx `at` are all seconds on the source's own clock
+(the same clock as the transcript and `killfeed.json`); `dur`, `in_dur`, a
+transition are what the viewer sees. So a callout lands on the kill whether or
+not a slow-motion ramp stretched it, and trimming `in` never walks an effect off
+its footage. Anything that hangs off *another clip* (music start, an SFX) is an
+anchor `{clip, marker | at | from:"end", offset}` resolved after the timeline
+exists - never an absolute time, which breaks when an earlier clip changes length.
+
+- **editspec.py** - `normalize(spec)` fills every default and raises
+  `SpecError` naming the field (`spec.clips[3].speed[1].rate: ...`);
+  `to_json` output loads back unchanged (a test pins it; the output block's
+  `faststart`/`preview` keys are accepted and ignored for that reason). Clips are
+  `type: clip` (`src,in,out,speed,interp,freezes,camera,grade,fx,overlays,markers,
+  audio,framing,transition_in,tags,captions`) or `type: card` (`dur,bg,overlays`). `XFADE_NAMES` is exactly ffmpeg 8's built-in xfade list (a test checks it
+  against `ffmpeg -h filter=xfade`; `fadebright` was in it and does not exist). A constant `"speed": 0.5` normalises to a key
+  with `at: null` and loads back (it did not: `to_json` wrote what `load` refused). A
+  clip's `captions` is a bool, written only when given (`false`: none here; `true`: even over
+  a kill callout). The spec-level `captions` block (`CAPTION_DEFAULTS`: `enabled, font, size,
+  color, highlight, outline, x, y, width, karaoke, censor`) is emitted only when the spec has
+  one, so a spec without captions round-trips unchanged; its text comes from
+  `work/_edits/<name>/captions.json` (see "Captions"), and `x`/`width` default to a box left
+  of centre (0.42, 0.52) because the stream's chat panel sits bottom-right and its minimap
+  bottom-left. `fx`
+  reuses fxspec's effect shapes but only `FX_ALLOWED=(punch, shake, flash, sfx,
+  sticker, text)`; ids are auto-assigned. Limits: 400 clips, 12 speed keys, **24
+  camera keys** (raised from 12: a four-kill run needs ~16), 24 overlays, 24
+  markers. `PROFILES` (`punchy|balanced|restrained`) are taste knobs - the pacing
+  gap, default transition, punch zoom, slow-mo rate, pre/post roll, SFX density -
+  not limits. `OUTPUT_PRESETS` follow YouTube's upload guide (H.264 High, yuv420p,
+  2 B-frames, closed 0.5 s GOP, AAC 48 kHz, faststart): `youtube_1080p60/30`,
+  `shorts_1080x1920`, `square_1080`, `portrait_4x5`, `preview_540p`.
+- **edittimeline.py** - `build_pieces(clip)`: a speed ramp becomes pieces of
+  constant rate, one per `RAMP_STEP` = 0.1 source seconds (the picture needs the fine steps); `src_to_out`, `compile_timeline`
+  (durations land on whole frames; an xfade overlap is capped at half of either
+  clip), `pacing()` (the hard gate borrowed from i-hate-editing: any stretch with
+  nothing new on screen longer than the profile's `max_gap`, a dead opening, an
+  overlay up < 1 s or > 4 s, too many SFX), `chapters()` (clips tagged `chapter`,
+  cards, >= 10 s apart, 0:00 forced).
+- **editfilters.py** - per-clip graph (`build_clip_graph`), in this order: retime
+  -> fps conform -> canvas (`fit|fill|blur`) -> grade -> camera -> overlays ->
+  flash -> transition fades -> exact-length `trim`. **One ffmpeg input per
+  retiming piece** (`-an -ss -t -i`), not one input split N ways - `concat` queues
+  every later branch's frames, which was gigabytes for a 40-piece graph. Audio is
+  ONE input per clip: a ramp is a single `atempo` group at its average rate
+  (`audio_groups`), because `atempo` loses ~25 ms per instance and a chain per 0.1 s
+  piece dipped at every boundary; the source is padded 0.07 s and trimmed back to
+  the exact planned length. `atempo` takes 0.5-2.0 so `atempo_chain` chains it.
+  xfade needs matching timebases (`fps=,settb=AVTB,setpts=PTS-STARTPTS` on every
+  node) and a final `trim=end_frame` (it comes out a frame long). Easing
+  expressions (`ease_expr`, `keyed_expr`) have a test that evaluates them against
+  `editspec.ease_value`. 30 ms audio fades at every cut (`audio_edges`).
+  **`camera_chain` spells the scaled size out in the crop** instead of reading it back as
+  `iw`/`ih`: with `scale=eval=frame` the frames change size but crop's `iw`/`ih` stay at
+  the size the link was configured with (the first, unzoomed frame's), so `iw-ow` was 0
+  and *every camera move since the engine was built pivoted on the top-left corner*,
+  whatever its x/y (found 2026-10-24 by measuring where a webcam box landed in a render;
+  pinned by `TestCameraPivot`, which fails against the old expression). The clip
+  fingerprint's `"v"` was bumped to 4 so no cached clip rendered with the old pivot is reused.
+- **editscene.py** - the scene map. `find_cam_box(rgb)` looks for the facecam as a
+  rectangle of *thin* cyan lines (hue 170-215, saturated; at most 2.5% of the frame tall,
+  which rejects a filled cyan area), top and bottom of one extent, sides border-coloured for
+  most of their height unless the box runs to the frame edge, 1.2-2.2 wide, 10-60% of the
+  frame wide: 54 of 54 hand-checked frames from two platforms, 47 boxes and 7 full-cam
+  scenes with none. Two findings from reading it back out of a *render*: the long lines are
+  bridged across breaks up to 3% of the frame wide (a line over foliage came out of the encoder
+  in three pieces), and a side needs only `SIDE_SAT` 0.35 saturation (a vertical border after a
+  zoom and an encode measured 0.52 against the 0.55 the long lines need); `DETECTOR_VERSION`
+  is part of the scene cache's name. It does not look for a face, so a **full-cam scene (no box) is "no
+  webcam"**, and nothing here classifies menus, maps, black screens, chat or the HUD.
+  `spans_from_samples` drops a box seen for under 0.4 s between two stretches with none
+  (a pattern in the picture that looked like one), fills a miss under 0.3 s between equal
+  boxes, merges boxes within 0.006 of each other (a span's box is the median) and marks an
+  interval with 4+ different boxes inside one sample step as `unstable` (the box is sliding
+  between layouts). Spans are `{t0, t1, cam: {x,y,w,h}|None[, unstable]}` in frame fractions;
+  `map_to_clip` converts them to the clip's output seconds. Measured on the 54 clips of the
+  first episode: ~33 ms a frame, 88 s cold for all of them (cached afterwards), and no clip
+  changed layout mid-clip - the mid-clip switch is tested on a synthetic video only.
+- **editframe.py** - `safe_view(zoom, x, y, box)`: the pan moved the least that keeps the
+  box plus `MARGIN` (0.008) in the window, the zoom capped only if the box would not fit
+  at all; `safe_camera(keys, spans, fps)` applies it to every key, gives the zoom-1.0 keys
+  the pan of the nearest zoomed key (their pan is free, and it is the one a zoom starts
+  from), and at a layout change inserts two keys `SWITCH_GAP` (1 ms) apart so the pan
+  changes between two frames; it returns notes for a capped zoom or a zoom held through a
+  sliding box. The webcam still zooms with the picture - what moves is the pivot, a few
+  percent towards the box. `violations()` is the invariant as a check (a box with MARGIN of
+  frame around it is held exactly, a test pins that over 400 random cases; one flush with the
+  source's own edge can lose up to `TOLERANCE`, 3 px at 1080p, mid-ease).
+  `clear_of_webcam(overlay, keys, spans, canvas)` clears the union of where the webcam lands
+  over the overlay's life; `overlay_collisions` reports. Not built: a targeted punch on the
+  action or the face (S3), a scene classifier, and anything for full-cam scenes, where a
+  centred zoom still crops the chat panel and the logo.
+- **editoverlay.py** - `render(item, canvas, out_path, font, icon)` draws a
+  `text`/`callout`/`image` overlay to an RGBA PNG at 2x supersampling; the PNG is
+  cached by `fingerprint()` (content + font + icon mtime). A callout is an accent
+  bar + the game's own weapon icon + headline + sub line.
+- **editaudio.py** - `find_peak` (5 ms RMS window, not the single biggest sample)
+  and `sfx_start`: an SFX is placed so its *peak* lands on the hit (`lead` 0.05 s
+  early), not its start; `detect_beats`/`snap_to_beat` (spectral-flux autocorrelation;
+  returns no beats rather than a guess); `click_score` (largest sample jump vs
+  local RMS - `editqa.CLICK_LIMIT` flags a join that pops).
+- **editqa.py** - `verify(ffmpeg, ffprobe, render, timeline, master, out_dir,
+  deep=True)` -> `{ok, checks[{name,status,detail}], artifacts}`: A/V length (picture
+  vs sound within 1.5 frames), length vs plan, loudness vs target (+-1.5), true peak,
+  black / frozen / silent stretches (**planned title cards are exempt** - a mostly-
+  dark still card is by design), **static picture** (`static_stretches`: the picture
+  sampled at 4/s at 160x90, a run of >= 3 s where under 2% of pixels change by > 12
+  grey levels; `freezedetect` never fires on a stream overlay - chat scrolls, a webcam
+  breathes - so a loading screen, a black screen and a privacy-policy page, 8-15 s each,
+  passed `frozen picture`), **level at joins** (`join_jumps`: the loudest-40% level of
+  1.5 s either side of a join, flagged past 9 dB; a join touching a card is skipped - on
+  a real episode 6 dB flagged 29% of joins, mostly kill clips whose gunfire is the point),
+  clicks at joins, pacing, **webcam in frame** (`webcam_in_frame`: for each clip that zooms
+  over a webcam it reads 1-3 samples of the *render* and runs the same detector; the box
+  must be within 0.02 of where the clip's scene map and camera keys put it, whole and not
+  cropped - a deliberately wrong camera fails it, tested. A sample is judged on the frames of
+  its 0.15 s, each against where the camera is *at that frame*: the border is a 1-px line that
+  a 540p preview encode smears on some frames - 14% of single frames of a preview found no box
+  with the webcam plainly on screen, and two short clips (one sample each) failed `verify` for
+  it; trying the frames of the sample took that to 5%. A box found in the wrong place on every
+  frame is still a miss. Preview-tier misses are warnings, the final render is the check), and
+  three that need the author's
+  `words.json` / `captions.json` (`verify(..., words=None)`; skipped when absent): **cuts
+  inside words** (`cuts_inside_words`: a clip edge where `editwords.word_snap` finds the
+  signal up inside a word; `warn`), **strong language** (`strong_language`: strong words in
+  the first 30 s of the *output*, from the word timing; `warn`) and **captions on screen**
+  (`captions_on_screen`: reads a render frame in the middle of each captioned clip's first
+  cue and looks for near-white or highlight-coloured pixels in the caption box; fails where
+  text should be and is not, warns when the size is under 4.5% of the frame). Writes `verify.json/.md`,
+  `webcam_NN.jpg` (one frame per zoomed clip with the expected box drawn in magenta; also
+  `clipbot edit scenes NAME`), a `loudness.png` (short-term RMS with cuts and events marked), `joins_NN.jpg`
+  contact sheets (a frame just after every join) and `moments_NN.jpg` (a frame
+  `MOMENT_LAG`=0.6 s after every marker, <= 64: where callouts are up). `ok` is false only on `fail`.
+- **editbeats.py** - the named moves of an editor, as fragments a lineup asks for. A *beat* is `{"do": NAME,
+  "at": source second, ...}` on a lineup clip; `expand(beat, Ctx)` returns `{freezes, fx, punches, overlays,
+  markers, sfx, after, warnings}` and `edittemplates.episode` merges it into the clip. `freeze_zoom` (a freeze of
+  `hold` s + a camera zoom + optional flash/sound/caption), `impact` (shake + flash + sound + optional sticker),
+  `caption_pop` (a big caption with an optional sticker), `replay` (a slower copy of the moment, tagged REPLAY,
+  inserted as a clip after the host, `<id>r<N>`, with camera keys across it so the pacing gate sees events).
+  **A zoom is a camera key, never an fx `punch`** (`punches` -> `_ambient_camera`/`_punch`): an fx punch scales
+  around the frame centre and crops a corner webcam; camera keys are what safe framing protects. A beat within
+  0.3 s of a clip's edge, an unknown parameter, an unknown move and an out-of-range value are `SpecError`s
+  naming the beat - never dropped. Sounds are *roles* (`hit`, `whoosh`, `glitch`, `scratch`) looked up in the
+  lineup's `beat_sfx`; a role with no entry plays nothing and `edit episode` prints `BEAT:`. **Transition
+  presets** (`apply_transition`, a chapter's `"transition"`) were picked by rendering each candidate xfade
+  between two real clips: `whip` = `hblur` 0.3 s (a real streak), `glitch` = `pixelize` 0.2 s, `zoom_through` =
+  a camera push on both clips under a 0.3 s `fade` (xfade's own `zoomin` dips through muddy brown-black), and
+  falls back to a plain cross-fade, saying so, when a punch is in the way or a card is on either side. A chapter
+  with a transition does not also get the chapter whoosh unless it says `"whoosh": true`. `clipbot edit beats`
+  lists them; `rules/look.md` in the edit skill is when to use them (restraint: Teo's roundups cut hard).
+- **Motion graphics (editmotion.py, edithud.py, hudsounds.py, `graphics/`)** - animated graphics from Remotion
+  (React) instead of Pillow stills. A spec overlay `{"kind": "motion", "comp": "Contact", "at": S, "hit": 0.55,
+  "dur": 3.2, "props": {...}}` names a composition in `graphics/src/Root.jsx`. **`at` is the source second the
+  graphic *lands*** (the count locks, the title slams), not its first frame: `edittimeline` starts it `hit`
+  seconds earlier (`t0 = local(at) - hit`; a landing near a clip's start cuts the front of the graphic, `trim`,
+  played as `-ss trim -i`). On a card `at` is card-local output seconds, as for every overlay. It is full-frame
+  and animates and places itself (`x`/`y`/`anim_*` are rejected; the fixed values are accepted so `to_json`
+  loads back). **Compositions are told their length, hit and fps through props (`dur`, `hit`, `fps`) and animate
+  in seconds against them**: the spec stays the one place that says when, and `COMPS` in `editmotion.py` (default
+  length and hit; a test holds it equal to `Root.jsx`) is the only other copy. Ids: `Title` (series card),
+  `OpTitle` (operation header over footage), `Contact` (a kill's report: range counting up to a lock on a 0-300 m
+  ruler, chips, victim), `Stats` (the debrief card), `Acquire` (a range finder that never settles: a tease),
+  `HlTitle`, `HlChapter`, `HlKill`, `HlTag`, `HlEnd` (the `hl` look, below), `Probe` (tests). `clipbot edit motion list` prints them with their props; `edit motion still COMP --frame N
+  --props FILE` draws one frame to a transparent PNG - **look at a still over real footage before it goes in an
+  edit** (an "OK" stamp sat on the word COMPLETE and a plate on the squad list until a still showed it).
+  - *Render.* `render_edit` has a `motion` phase before `clips`: every distinct job (`make_job`: sha1 of comp,
+    props, dur, hit, fps, scale, `source_hash()` - all of graphics/src, the sizes of public/, package.json - and
+    the size+mtime of any `file:<png>` in the props) not already in `work/_cache/edit/motion/<key>.mov` is drawn
+    by **one** `node graphics/render.mjs` per batch (bundle once, one browser reused), ProRes 4444
+    `yuva444p10le`, written as `.part.mov` and renamed. `file:` props are inlined as data URIs by the script (the
+    page is served over http); a missing file becomes `null`, the composition draws without it. Drawn at
+    scale 1, 1/2 or 1/4 of 1920x1080 and nothing else (`scale_for`): Remotion refuses a scale that does not give
+    whole pixels (1/6 of 1080 came out 180.036), and ffmpeg scales the rest; a preview draws at 1/2, a quarter
+    of the pixels. An output that is not 16:9 leaves a motion overlay out with a warning. ~10 s per graphic;
+    ProRes alpha is large (a 7 s full-frame card is ~150 MB at final scale), the cache is `edit clean`-able.
+  - *Compositing.* `editfilters.overlay_chains` has a motion branch: `[i:v]scale=W:H:flags=bicubic,format=rgba,
+    setpts=PTS-STARTPTS+t0/TB` then `overlay=x=0:y=0:enable=between(t,t0,t1):eof_action=pass:format=auto`.
+    `clear_of_webcam` skips motion overlays (full-frame; a composition keeps its pieces off this stream's layout:
+    webcam top-right, chat bottom-right, minimap bottom-left, so plates sit top-left), and a motion overlay alone
+    does not trigger the webcam scene scan. **Pacing:** a motion overlay counts as an event at its first frame, at
+    its hit and every 2 s while up, and may stay up 8 s (`DWELL_MAX_MOTION`) against a still's 4 s, because it
+    keeps moving. `report["motion"]` = `{graphics, drawn}`.
+  - *Tools.* **Node 22+** (`tools.node`): this machine's PATH has Node 20, so a portable Node 22 (the zip from
+    nodejs.org, checked against SHASUMS256) sits under `tools/` (gitignored). **Chrome** (`tools.chrome`): the
+    regular Chrome is driven in new-headless mode (`chromeMode: 'chrome-for-testing'`) because Chrome 142 has no old
+    headless; null lets Remotion download its own headless shell instead. `graphics/node_modules` (~220 MB) comes
+    from `npm install` in `graphics/`; `@remotion/*` and `remotion` are pinned to one exact version because they
+    must match. Fonts in `graphics/public/fonts`: Bebas Neue and Anton (the library's, OFL) and Share Tech Mono
+    (OFL, from @fontsource); `useFonts()` holds a render until they load. Remotion's licence (read from its
+    LICENSE.md) is free for individuals and for-profit organisations of up to 3 employees, a company licence above that. `check_ready(settings)` says what is missing.
+  - *The HUD look* (`lineup["look"] == "hud"`, `edithud.py`; AFTER ACTION, report 01). `edittemplates.episode`
+    draws a `Title` card, an `OpTitle` over the first seconds of every labelled chapter (landing
+    `OP_LANDING` = 0.9 s in), a `Contact` plate on every kill (instead of the Pillow callout; two kills closer than a
+    plate's life stack 372 px apart; a clip with `"hero": true` gets the large plate on its longest kill, with
+    `hero_note`), and a `Stats` card, all from numbers the lineup carries: the feed's distance (a kill with none
+    is a plain KILL CONFIRMED plate, never a guessed range), the chapter's own kill count, the tally of the kills
+    that are *in* the edit (`edithud.tally`; `facts["tally"]`). Lineup keys: `hud {kicker, sub, end_title, next}`,
+    `hud_sfx {contact, title, op, ratchet, stamp}` (each `{asset, gain_db}`; sounds land on the graphic's hit,
+    `align: peak`), `beds [{asset, gain_db, from_chapter, to_chapter, fade_in, fade_out}]` (one music bed under
+    several chapters - a chapter's own `music` restarts the track), and on a clip `kill_ids ["k004", ...]` (a window
+    chosen by hand around kills named by `killfeed.json` id, so it still gets plates), `motion [{comp, at, ...}]` (a
+    graphic placed by hand, e.g. `Acquire`) and `hero`. A kill clip's aftermath gets a slow push-in so the
+    seconds after the plate are not a dead stretch (`_drift` toward the clip's end). **`hudsounds.py`** synthesises
+    the cues (ticks that slow into a lock, a riser and boom, a whoosh into a thump, a ratchet, a stamp, a sweep)
+    with numpy only, so they are CC0 and deterministic; each peaks where its graphic lands (a test checks).
+    `clipbot library synth` writes them into the library (`sfx/`, with a sidecar) and prints their ids.
+  - *The `hl` look* (`lineup["look"] == "hl"`, `edithl.py`; TECK HIGHLIGHTS, the MW4 highlights video). A gaming-
+    channel reel rather than a debrief: near-black ink, the channel's cyan `#35D0FF` (his facecam border), white
+    Anton type, hot red for a headshot and gold for the game's own medals, every plate leaning like a "/"
+    (`graphics/src/partsHl.jsx`: `Para`, `Slash`, `HlBackground`; palette `H` in `theme.js`). Compositions: `HlTitle`
+    (the series card, an opaque plate that slams in on the hit), `HlChapter` (a numbered header over the first
+    seconds of a chapter, `CHAPTER_LANDING` = 0.6 s in), `HlKill` (a plate for one kill in the **game's own words**:
+    the line it printed - KILL / HEADSHOT KILL / MELEE KILL - the medals stacked under it, and the game's own
+    multi-kill line), `HlTag` (a short label that pops in: a clip's `label`), `HlEnd` (stat tiles counting up, then
+    a sign-off line). Layout is for this stream's HUD (facecam top-right, chat bottom-right, minimap and scoreboard
+    top-left, the game's own kill popup centre-right): plates sit bottom-left (`bottom` 90 px, the stack grows upward), headers and tags
+    top-centre-left (x 300, y 118; a tag sharing a clip with a header goes to y 300). **What a plate says comes from
+    `killfeed.json`'s `popup`** (the MW4 profile); `kills_from_killfeed` copies it onto a kill only when it exists,
+    so a Wardogs kill dict is exactly what it was. `popup_tags` takes `medals` then `situations`, best first
+    (`TAG_ORDER`), at most 3, and never `objective` (OFFENSE/DEFENSE are the reader's weakest call, ~85%) or
+    `support`; a kill with no popup gets KILL, or HEADSHOT KILL when the feed said headshot, and no medals. A
+    DOUBLE KILL banner is the game's own multi line - a run of kills is only named from the chain count when no
+    popup was read at all. `plate_durations`: a plate is cut short (>= 1.0 s) when the next kill lands before it
+    would be gone, so two never share the screen. Lineup keys: `hl {kicker, sub, tag, end_title, end_line, foot,
+    stats [{label, value, unit}]}` (without `stats` the end card shows the edit's own counts from `edithl.tally`:
+    kills, headshots, quick scopes, longshots, zero ones left out; `edithl.night(killfeed_doc)` gives the same
+    counts for the whole stream), `hl_sfx {kill, title, chapter, end}` (the engine's existing `kill_sfx` and
+    `sfx.chapter` still play, so `hl_sfx.kill` / `.chapter` would double them), a clip's `label` (a tag) and
+    `tone` (cyan|gold|hot). Drawn stills over real footage were the check (they found the end card's long tile
+    label overflowing). Not built: a plate that shows the XP or the streak counter (not read), and a layout for
+    a stream whose HUD differs.
+- **editdeliver.py** - `build_package(...)`: `VARIANTS` (`shorts` 1080x1920 <= 180 s,
+  `square`, `portrait`) re-frame the master with the blur-fit canvas and **copy the
+  audio** (a hero platform deserves a real `edit render --preset`); thumbnails are
+  candidate frames 0.45 s after each marker, never within 0.3 s of a join, scored
+  by Laplacian sharpness x exposure, >= 5 s apart, JPEG <= 2 MB; `chapter_lines`
+  checks YouTube's three conditions (starts 0:00, >= 3, each >= 10 s);
+  `title_options`; writes `post.md/json` and `manifest.json` (sha1 of everything).
+  The post text comes from the kill counts unless the author passes `titles`,
+  `fact_lines`, `credits` and `hashtags` (`edit deliver` reads them from `facts.json`;
+  `facts.notes` become the "Read before publishing" list): a roundup that is not about
+  kills has nothing honest to say with a kill count. `compose_thumbnail(frame, text, out,
+  font, accent, side, zoom, focus)` is the designed thumbnail: the frame graded
+  (contrast 1.12, colour 1.22, unsharp) and vignetted, 1-3 lines of heavy outlined type on
+  `side` (the last line in the accent), a thin accent frame, JPEG <= 2 MB; `zoom` + `focus`
+  (the person's centre) crop closer and slide the person to the other side (a subject
+  at 45% of the frame cannot reach 70%: the crop stops at the edge); `legibility` is the
+  luminance spread of the words at 168 px (< 0.5 warns). `clipbot edit thumbnail NAME
+  --at S --text "..." [--side --zoom --focus --font --accent --out]` takes the frame from
+  the final render. Face placement is manual until a face locator exists.
+- **editmoment.py** - the moment engine; read "Moments" below for why it exists.
+  `arcs_from_kills(events, duration, lead=14, tail=7, merge_gap=16, max_arc=90)`: kills
+  within `merge_gap` are one arc, the window is `lead` before the first to `tail` after the
+  last, arcs whose windows touch are merged (so nothing is cut twice) unless that would pass
+  `max_arc`, in which case the boundary goes halfway between the two kills. `build(ws,
+  settings)` reads `killfeed.json`, moves each edge into the nearest pause in the speech
+  (`editcut.find_cut`), scores the arc (`score_arc`: `kills` = sum of
+  `edittemplates.kill_score`, `multi` 1.5 per extra kill, `reaction` 0.7 x the z-score of a
+  loudness spike (`highlights.compute_energy_spikes`) inside it capped at 3, `chat` 0.4 x the
+  chat-rate multiplier capped at 2, `analysis` 2.0 if `candidates.json` picked an overlapping
+  stretch) and attaches the transcript lines; the parts are stored, so a ranking can be
+  argued with. `coverage(ws)` is a verdict per stream (`not scanned`, `feed only (rescan...)`,
+  `unread or no kills`, `feed mostly covered`, `ok`); it is NOT a count of the kills that
+  happened - that needs the end-of-match scoreboard, which is not read. `evidence_sheet`
+  draws a contact sheet: a dozen tiles across the arc with a red border and a `KILL 68m HEAD
+  NADE` tag on each kill, one just before the first, the transcript lines (lines in
+  Devanagari are not drawn - Pillow without libraqm cannot shape them - and are printed by
+  `moments show`), the analysis's own words. A YouTube arc is fetched once through
+  `ytsegments` and cached under `<workspace>/moments/_seg/`. `range_arc(ws, a, b)` makes the
+  same sheet for any stretch by hand (`moments sheet --range`), which is how a clip is judged
+  *with its surroundings*.
+- **Moments (the rule, and the measurement behind it)**. An episode's clips used to be chosen
+  from `candidates.json` descriptions and transcript lines. Evidence sheets of those clips
+  showed the failure: a clip captioned "mortar landed on my face" ran over a quiet walk
+  through a yard (he was *retelling* it; the transcript said where, not what was on screen),
+  and "I hope you get him - and the kill comes" ended before the kill. Also measured: the
+  audio does **not** mark where a firefight began (the rate of sharp high-frequency onsets in
+  the 40 s before 70 known kills was 0.34/s, at random times 0.35/s; the mix is the voice), so
+  lead-up is a policy (`moments.lead`), corrected by looking at the sheet.
+  `edittemplates.context_issues(lineup)` is the gate: a lineup clip with `kills` must start
+  >= 10 s before the first and end >= 5 s after the last (`MIN_LEAD`, `MIN_TAIL`) unless it is
+  `"cutaway": true`; `edit episode` prints a `CONTEXT:` line per clip that falls short.
+  `edittemplates.expand_moments` lets a lineup clip be `{"src": alias, "moment": "m004",
+  "trim": [lead_cut, tail_cut], "at": first_kill_seconds}`: `in`/`out`/`kills` (with the feed's
+  weapon icon) come from the arc, so a clip is chosen by id from a sheet instead of times
+  copied by hand. Ids are positional (`m001`... by time), so a rescan that finds more kills
+  shifts them: `at`, when given, must match the arc's first kill within 2 s or the expansion
+  fails naming the drift. `edit episode --no-snap` is right for such a lineup (the arcs'
+  edges were moved into pauses when they were built).
+- **editcut.py** - `find_cut(wav, t, kind)` moves a cut into the nearest gap in the
+  speech: `read_envelope` (RMS per 10 ms over a 60 ms window) -> `find_pauses` (a run of
+  >= 0.2 s in the bottom 30% of the stretch's *own* dynamic range between its 10th and
+  90th percentile; a stretch less than 12 dB wide has none - **a median-based floor was
+  tried and sits below the noise floor of mostly-quiet talk**) -> `cut_point` (an `in`
+  lands 0.25 s before the speech resumes, an `out` 0.3 s after it stops). No gap within
+  `window` (0.8 s) means `snapped: False` and the time is left exactly as authored - it
+  is never moved on a guess. `clip_level` (mean of a clip's loudest 40% of frames) and
+  `prepare_lineup(lineup, wav_for, snap, match)` snap every clip's in/out and set a
+  `gain_db` that moves each clip 85% of the way to the lineup's median level, <= 8 dB
+  (a clip with `kills` keeps its window, `"snap": false` opts out, an authored `gain_db`
+  is kept). Findings that shaped it: transcript line starts matched speech onsets to
+  ~0.1-0.3 s, but a snap computed on one context window can differ from another's, and
+  one landed 0.5 s inside the last word of a line - so a cut that matters to the words is
+  pinned with `"snap": false` after checking it against the envelope.
+  `prepare_lineup(..., words_for=)` adds the word-aware pass: a clip's `snap` is `true` (pause
+  snap, then word snap), `"words"` (word snap only - what `expand_moments` sets, since an
+  arc's edges were already moved into pauses) or `false`; the word snap runs whenever
+  `words_for` is given and only ever moves an `in` earlier or an `out` later (<= 0.6 s), so a
+  clip only grows. Report rows carry `inside_in`/`inside_out`.
+- **editwords.py** - where each spoken word starts and ends, for cuts, captions and the
+  strong-language check. `words_for(settings, ws, a, b, fetch=True)` returns the words in
+  [a, b], transcribing a window `PAD`=2 s either side with OpenAI `whisper-1`
+  (`timestamp_granularities=["word"]`, ~$0.006/min) only when no stored window covers it;
+  store: `work/_cache/edit/words/<workspace slug>.json`, shared between edits.
+  **Language is not `transcribe.language`**: `words.language` (default auto) and
+  `words.prompt` (`HINGLISH_PROMPT`, a Roman-script Hinglish line). Measured on real clips:
+  Hindi-forced wrote Devanagari nonsense over English speech and "Like share and subscribe" over
+  game noise; auto + the prompt writes Hinglish the way people type it and cut the
+  captions the model was unsure of from 48% to 23%. A window records a `sig` (hash of
+  model/language/prompt); one fetched under other settings is not reused and is replaced.
+  Known cost: a window of real but quiet speech can come back as emoji (`🔥🔥🔥`) where
+  Hindi-forced found words - symbol-only tokens are dropped, and `edit words` names the clips
+  that ended up with none (`NO WORDS HEARD`). A window whose text is the prompt itself
+  (`echoes_prompt`) is treated as no speech. `repair` spreads a run of words given the same
+  instant (marks them `est`); `voiced_spans` adds `vs`/`ve` (outer edge) and `vi` (runs) from
+  the audio envelope (threshold = floor + 0.35 x (peak - floor)), and a word with under 60 ms
+  voiced is `silent`; `inside_word(words, t)` is true only where the sound is up
+  (a pause inside a long word is a legitimate cut); `word_snap(words, t, kind)` finds where
+  to move. `strong_words(text)`: whole-word matching for short Latin words ("chut" is in
+  "parachute") plus Devanagari substrings. Measured on a real episode: 17 of 106 cut points
+  split a word; 6 after word-snap (the rest are pinned clips or have no clean place within 0.6 s).
+- **editcaptions.py** - what is said, on screen. The recogniser's text is not fit to show,
+  so the on-screen text is written: `generate(settings, clips)` sends each clip's numbered
+  words to `captions.model` (default `claude-sonnet-5-5`; one call per clip,
+  `captions.concurrency`) and gets *chunks* `{from, to, text, conf}` - 2 to 7 words, at most
+  `MAX_CHARS`=34 - because the model's words cannot be matched one to one with the
+  recogniser's, but a chunk's start and end can be taken from the words it covers. `conf` is
+  the model's own rating of whether the text is what was *said*; a cue under
+  `captions.min_confidence` (0.6) is kept in `captions.json` with `off: true` and not drawn:
+  a wrong subtitle is worse than none. A reply that cannot be parsed falls back to the
+  recogniser's own words (`fallback: true`, said at the end of `edit captions`).
+  `captions.json` (`work/_edits/<name>/`, schema 1) is the author's: cues in the *stream's*
+  seconds, hand-editable (flip `off`, fix `text`), and `edit captions --clips a,b` redoes only
+  those clips and keeps the rest. At render time (`stages/edit.py`, after framing) each
+  captioned clip's cues are mapped through its retiming (`to_output`) and written as one
+  `.ass` (`ass_document`, karaoke `\k` tags, brand font via `fontsdir`, `\fad` 70/50 ms,
+  highlight = the spec's `highlight`) burned in by `editfilters.captions_chain` after the
+  overlays; `censor` (default on) masks strong words in the text (`f**k`). A word is
+  highlighted at most `MAX_WORD`=1.1 s (the recogniser stretches words over pauses). A clip
+  with a `kill` marker gets no captions unless its `captions` is `true`: the callouts live
+  where captions would. A clip fingerprint gains a `caps` part only when a clip has captions, so
+  an uncaptioned render is byte-identical to before.
+- **edittemplates.py** - `kill_montage(kills, sources, ...)` -> spec dict.
+  `kills_from_killfeed(data, alias, root)` adapts `killfeed.json`. Kills within
+  12 s share a clip; clips are chaptered HEADSHOTS -> 50 m+ -> 100 m+ -> MULTI-KILLS
+  -> NADES (`order=chapters`; plain kills have no chapter and are left out - use
+  `chronological` for all of them); each kill gets a marker, callout (`DOUBLE KILL`
+  builds across a clip), punch zoom (max 4 per clip), flash on nades/headshots, a
+  slow push-in across any lead-up or gap longer than 0.8 x `max_gap` (so the
+  montage passes its own pacing gate - a test asserts it), and an optional
+  slow-mo ramp (`slowmo=none|nade|special|all`). Hand-editing the output is
+  expected: it is a first draft that is structurally right. The per-kill decoration is
+  `kill_clip_parts(...)`, shared with `episode`.
+  `episode(lineup, facts=None)` builds a numbered variety roundup in the shape of Teo's
+  MISH MASH series from the *author's* lineup (it picks nothing): cold open -> sting
+  card (`nochapter`, optional theme bed) -> chapters -> end card (dark, with a music bed:
+  text on a card never stays up past the 4 s dwell limit). A lineup is `{name, series,
+  number, title (None until chosen - **never drawn into the picture**), profile
+  (default restrained), grade, sources, sfx {sting, chapter}, kill_sfx, slowmo,
+  cold_open {title, whoosh, clips}, sting {dur, music}, chapters [{title, label, whoosh,
+  music, clips}], end {dur, music}}`; a clip is `{src, in, out, note, label, punch [source
+  seconds], kills, gain_db, speed, ambient}`. The first clip of a chapter is tagged
+  `chapter` (so the YouTube chapter list is the lineup), gets a lower-third at top centre
+  (`LABEL_Y` 0.10, clear of a webcam either side and of the chat) and a whoosh; a clip's own
+  `label` stacks under it. `lineup.brand` = `{accent, label_style, title_style, styles
+  {id: text style}}` puts every lower-third and card in the brand typeface with the accent
+  bar/number; `edit episode` saves `styles` to the library's `textstyles.json` first
+  (idempotent), so the style ids the overlays name exist; no `brand`, nothing changes.
+  `master.glue` (a spec key, off by default, **on for an episode**) runs `GLUE_FILTER`
+  - highpass 60 Hz + a 2:1 compressor, threshold 0.07, makeup 1.6 - on the whole mix
+  *before* it is loudness-measured, so the linear loudnorm pass gets the numbers of the
+  signal it is applied to. A clip with no kills gets `_ambient_camera`: a slow push-in
+  (zoom 1 + 0.6 x the profile's punch) with a key at least every 0.8 x `max_gap`, plus a
+  snap-in on each `punch` - the pacing gate counts keys, so a talking clip needs them. A
+  clip with `kills` gets the montage treatment (callouts, punches, slow-mo, `kill_sfx`);
+  a chapter's `music` bed spans exactly its clips. `clipbot edit episode NAME lineup.json
+  [--no-snap] [--no-match] [--force]` runs `editcut.prepare_lineup` first.
+- **edittaste.py** - `work/_edits/taste.json`: `add/retire/active`. Nothing in the
+  renderer reads it; whoever *writes the spec* does (see the skill), because a
+  taste is a judgement and belongs in the spec where it can be seen.
+
+Edit **skill**: `.claude/skills/clipbot-edit/` (SKILL.md, HARD-RULES.md,
+`rules/*.md`) holds the working method and the rules, each with the failure that
+produced it; read it before cutting an edit. It adapts the rules-from-failures,
+verify-before-present and pacing-gate ideas of github.com/ranahaani/i-hate-editing
+(MIT).
+
 ## Library system (clipbot/library.py)
 
 - Root: `library.dir` setting, else `<work_root>/_library` (a sibling of
@@ -1745,6 +2596,15 @@ error message instead of a silent no-op or a 500.
   recorded) for one of `transcribe`/`analyze`/`cut`/
   `audio`/`download`/`compile`/`run` — needed for stages like transcribe
   (and compile) that write no partial file to detect otherwise.
+- **Edits** (`/edits`, `/edits/{name}/review`; `templates/edits.html`, `edit_review.html`, `static/edit_review.js|css`):
+  not a workspace page - an edit lives under `work/_edits/<name>/`, validated by `get_edit()` the way a slug is
+  (`EDIT_NAME_RE`: a name, never a path). Routes: `GET /api/edits`; `GET /api/edits/{name}/review?which=` (the
+  versions that can be played, that render's chapters and clips with the caption text each shows, what `verify`
+  flagged, the comments, the taste rules); `POST /api/edits/{name}/comments`; `PATCH|DELETE .../comments/{id}`;
+  `POST .../comments/{id}/taste`; `GET /media/edit/{name}/{preview|final|v<N>}` (Range-served - the preview
+  is ~300 MB, which is why this is a dashboard page and not a hosted artifact). The page polls every 8 s so
+  comments written by the CLI or by Claude while it is open appear; it never writes anything but `review.json`
+  and, on request, the taste file.
 - **Platform tabs**: `base.html`'s topbar carries a Kick | YouTube tab strip;
   every page passes `platform` so the tab you're inside stays lit (the library
   pages from their route, workspace pages from `ws.platform`). `library.html`
@@ -2239,7 +3099,10 @@ Sections and the values worth knowing without opening the file:
   gitignored, so a fresh git worktree doesn't have it - set `CLIPBOT_FFMPEG`
   there.) `yt_dlp` is a bare `yt-dlp`; the one on this machine's PATH can't do
   YouTube, so YouTube work needs `CLIPBOT_YT_DLP` pointed at a current install
-  (see the youtube.py section).
+  (see the youtube.py section). `node` (`CLIPBOT_NODE`) is the Node 22+ that draws motion
+  graphics - the portable one under `tools/` here, a bare `node` anywhere PATH has a new
+  enough one - and `chrome` (`CLIPBOT_CHROME`) the Chrome Remotion drives (null = Remotion
+  fetches its own headless shell); see "Motion graphics".
 - **`download`** — `format` pins `height<=720` explicitly ("best" once
   silently returned 160p); `fallback_to_kick_dl: false` (see above);
   `http_chunk_size: "10M"` (yt-dlp bandwidth-throttling-bypass flag,
@@ -2315,6 +3178,35 @@ Sections and the values worth knowing without opening the file:
   `category_id` (`"20"`, Gaming), `made_for_kids` (`false`), `chunk_mb` (`16`;
   about three held in memory in stream mode), `max_retries` (`8`) and
   `stream_container` (`"mp4"`).
+- **`killfeed`** — `player` (`"Teck"`), `fps` (`1.0`), `scale` (`3`), `crop`
+  (`"620:230:0:440"`, `W:H:X:Y` of the feed in a 1280x720 frame), `chunk_seconds`
+  (`1800`, how much video is decoded to PNGs at a time), `game` (`"wardogs"`; `"mw4"` or
+  `--game mw4` picks the Call of Duty: Modern Warfare 4 profile) and a nested `mw4.*` block:
+  `feed_crop` (`"0.0:0.40:0.31:0.26"`, `X:Y:W:H` as fractions), `popup_fps` (`6.0`, how often the
+  skull is looked for), `popup_threshold` (`0.7`, the match score that counts as a skull) and
+  `popup_gap` (`0.5` s within which sightings are one popup). The skull's own region, the sure
+  threshold (0.8) and the text reader's constants are in `killfeed.py`, not settings: they are
+  measurements of that HUD, tied to the template and seed files.
+- **`edit`** — `segment_pad` (`0.6` s cut either side of each clip so a zoom or
+  ramp never runs out of picture), `min_source_height` (`720`: the floor for a
+  YouTube source in an edit, `0` turns it off), `safe_framing` (`true`: the webcam scene map
+  and the camera/overlay adjustments above; `false` renders the camera as authored),
+  `thumbnails` (`3`).
+- **`moments`** — `lead` (`14.0`), `tail` (`7.0`), `merge_gap` (`16.0`): the arc policy above; `voice_weight`
+  (`0.0` = off): the reaction map's weight in an arc's score (see events.py).
+- **`events`** — `model_file` (`null` = `<work_root>/_cache/models/panns/Cnn14_16k_mAP=0.438.pth`) and
+  `threads` (`0` = torch's default). Nothing else is tunable: the model, its checkpoint's MD5
+  and the category-to-class table are constants in `panns.py`, because a changed checkpoint is a
+  different measurement. `analyze.signals.events` (`true`) and `events_min_p` (`0.4`) control
+  whether laughter/shouting peaks from `events.json` annotate the transcript sent to `analyze`.
+- **`words`** — `model` (`"whisper-1"`: the only OpenAI model whose response carries word
+  timestamps), `language` (`null` = auto-detect; **not** `transcribe.language`, see
+  `editwords.py` for why) and `prompt` (a short Roman-script Hinglish line; `""` sends none).
+  Changing any of the three refetches the windows.
+- **`captions`** — `model` (`"claude-sonnet-5-5"`), `min_confidence` (`0.6`: a cue the
+  model rates lower is written to `captions.json` as `off` and not drawn), `concurrency`
+  (`4` parallel calls, one per clip). The look (size, colours, position) is the *spec's*
+  `captions` block, not a setting.
 - **`brief`** — `dir` (`""` = `<work_root>/_brief`; env `CLIPBOT_BRIEF_DIR`):
   where the stream brief's brief.json, live state, markers, feedback, `brand/`
   and `fonts/` live. Nested **`sounds.<event>`** (not in settings.json): `false`,
@@ -2390,7 +3282,14 @@ Sections and the values worth knowing without opening the file:
   channel/playlist/Short URLs raising a useful `ValueError`, the bare-id opt-in
   (an 11-character Kick channel name must never parse as a video id),
   `Workspace.for_url` recording platform/video id/canonical URL,
-  `source_mode()`, and `source_audio_path()` ignoring yt-dlp scratch files.
+  `source_mode()`, `source_audio_path()` ignoring yt-dlp scratch files, and
+  `video_path()` never returning `source_audio.*` (a YouTube workspace still holding
+  its audio download stays `embed`).
+- `tests/test_reel_stage.py` — `_maybe_script_filter` (short graph untouched, long
+  graph written to `logs/fx-<id>.filter` behind `-/filter_complex` with the rest of
+  the argv unchanged, signature follows the graph, dry run writes nothing), plus
+  real-ffmpeg renders (skipped without ffmpeg) proving the file form is accepted
+  and produces the same frames as the inline form.
 - `tests/test_youtube.py` — yt-dlp is never run except in `TestRunYtDlp`,
   which drives a real subprocess (this Python) to prove progress parsing, the
   new-phase-on-reset behaviour and cancellation. Everything else stubs
@@ -2449,6 +3348,59 @@ Sections and the values worth knowing without opening the file:
   (stale time before first play, seek-from-ended restarts, no timeupdate).
   Skipped without Node. Mutation-checked for the pending-seek path, the stale
   tick guard, the pause-after-seek, and the referrer policy.
+- The edit engine, one file per module (all under `tests/`): `test_editspec`
+  (defaults, every rejection names its field, `normalize(to_json(x)) == x`),
+  `test_edittimeline` (retiming math, anchors, pacing gate, chapters),
+  `test_editfilters` (golden fragments; **easing expressions evaluated numerically
+  against `editspec.ease_value`**; a real-ffmpeg smoke test that a plain, a
+  slow-mo-ramp+camera+flash and a freeze clip each come out exactly the planned
+  frame count with sound the same length), `test_editaudio`, `test_editoverlay`,
+  `test_editqa` (detectors shown media with a known flaw: black, silent, frozen),
+  `test_editdeliver` (incl. a real package build, and the author-supplied post text
+  with no ffmpeg), `test_edittemplates` (+ taste; asserts the montage passes its own
+  pacing gate and camera keys rise; the episode's running order, chapter list,
+  lower-thirds, ambient camera inside the gap, kill clips, music anchors, title never in
+  the picture), `test_editcut` (synthetic speech/gap audio: pauses, `find_cut` in/out,
+  unsnapped in steady noise, level matching, `prepare_lineup`'s exceptions;
+  mutation-checked on the cut point and the pause threshold),
+  `test_edit_stage` (a full render of an xfade + card + ramp + music + SFX edit on
+  synthetic media: length, A/V sync, loudness near target, **a re-render reuses
+  every clip**, one changed clip re-encodes alone, a render never overwrites
+  spec.json), `test_editcli` (incl. `edit episode` end to end on a synthetic wav),
+  `test_editwords` (repair of collapsed words, voiced spans on synthetic audio, `inside_word` /
+  `word_snap`, whole-word strong-language matching, the fetch against a fake client: no
+  language pin, the prompt sent, symbol-only tokens dropped, a prompt echo treated as no
+  speech, a window from other settings neither reused nor kept; mutation-checked on each),
+  `test_editcaptions` (chunk parsing incl. a reply with prose after the JSON, confidence
+  gating, cue timing from word spans, stretched words capped, `to_output` through a ramp,
+  the `.ass` text and karaoke tags, the censor), `test_edit_captions_render` (real ffmpeg:
+  the caption is up while its cue is and not before or after, the highlight colour appears as
+  words are spoken, no captions block / `captions: false` / a kill callout draw nothing, a
+  changed cue re-renders only that clip, a missing `captions.json` is a warning, and `verify`
+  both finds the text and fails when the timeline promises captions the render lacks),
+  `test_panns` (the label table and that each category's classes are what its name says; the
+  frame arithmetic; the checkpoint - only the pinned MD5 verifies, a download is kept only when its
+  MD5 matches and its host is allowed, a present file is not fetched again; the architecture's
+  parameter names and shapes; the mel table; chunk margins; a pickle that carries code is refused
+  while the checkpoint's own numpy array is admitted), `test_audioevents` (categories, peaks, the
+  stream-clock offset of a partial scan, AUC/benchmark functions), `test_events_stage` (the stage with
+  the model replaced by a fake, the commands, `voice` off/on in moment ranking, the analyze tags off
+  by default; all mutation-checked), `test_killfeed` (synthetic OCR words, icons, and the popup: the real misreadings of one
+  clip, a shop that says "confirm" is not a kill, runs, the merge with feed rows; for the MW4 profile - not
+  mutation-checked - the FFT matcher against a plain loop, skulls per frame, runs and the split of a stack into
+  kills, `popup_runs`'s sure/unsure flag, `read_strip` on 11 real strips cut from the stream (tests/data/mw4_strips),
+  lines across frames, `attribute_lines`, and the text pass with ffmpeg stubbed),
+  `test_editmoment` (each arc rule, the ranking parts, coverage verdicts, `build` on a temp
+  workspace; the `context_issues` / `expand_moments` tests are in `test_edittemplates`),
+  `test_editscene` (the detector on synthetic
+  frames: boxes in both real layouts and against the edge, and what must NOT be one - a cyan
+  blob, a filled area, another colour, too small, tall, two sides; the span rules; a real
+  video whose box jumps at 1.0 s found to within a frame), `test_editframe` (the window
+  geometry, the safe pan over both layouts and 400 random boxes, layout switches, overlay
+  moves), `test_edit_framing` (real renders: the box where the geometry says before and after
+  a layout jump, the control that the centred zoom cuts it off, the pivot regression, verify
+  passing and failing, an overlay moved off the webcam). The
+  ffmpeg-using tests skip when no ffmpeg resolves.
 - `tests/test_brief.py` — the stream brief: validation messages, Steam merge,
   `render_page` placeholders and the `</script>` escape, newest-`v`-wins state
   (and a new day replacing yesterday's), marker/feedback validation, and the
@@ -2583,6 +3535,38 @@ Sections and the values worth knowing without opening the file:
   to its binary, so that never raises this project's floor - see the
   youtube.py section.)
 
+- **Edit positions are source seconds, durations are output seconds** (see "The
+  edit engine"). Anything hanging off another clip is an anchor, never an absolute
+  time. Don't convert a position to "seconds into the video".
+- **A camera move never crops the webcam, and pivots where it says.** Safe framing
+  (`edit.safe_framing`) is what keeps the box in the window; the crop in `camera_chain` must
+  never read `iw`/`ih` back from a frame whose size changes (see the editfilters bullet).
+  Change the camera chain and `tests/test_edit_framing.py` (real ffmpeg) must still pass.
+- **The PANNs checkpoint is only ever downloaded by `clipbot events fetch-model`, only from an allow-listed
+  host, only kept if its MD5 equals the pinned one, and only loaded `weights_only=True` with the
+  allow-list in `panns._safe_globals`.** Don't loosen any of the three to make a different checkpoint
+  load; a different file is a different (unmeasured) model.
+- **A reaction-map score does not rank or annotate anything unless switched on** (`moments.voice_weight`,
+  `analyze.signals.events`): measured, laughter/shout were a weak hint on this channel's audio.
+- **A final render archives the final before it and never loses it**: the new file is muxed to `.part.mp4` and
+  only then swapped in (`editversions.commit_final`), so a failed render leaves the live final where it was. A
+  preview is never versioned.
+- **A review comment is resolved with what changed and where it was seen** (`done.how`, `done.in`); it follows
+  the clip id and offset, not the second, because a second moves between versions.
+- **A render never overwrites `spec.json`** - it writes `render/<name>.<tier>.spec.json`.
+  (A preview once replaced the author's spec with its own 540p output block.)
+- **Words are fetched with auto-detected language and a Hinglish prompt, never
+  `transcribe.language`.** A Hindi-forced window returned Devanagari nonsense over English
+  speech (measured, `editwords.py`); the stream's own transcript is still Hindi-pinned.
+- **A caption the model is unsure of is not drawn.** `captions.min_confidence` gates it into
+  `off: true`; the cue stays in `captions.json` for the author to fix. Don't lower the gate to
+  raise coverage - on this channel's Hinglish about a fifth of the lines are not recoverable.
+- **Graphs go to ffmpeg with `-/filter_complex <file>`, never
+  `-filter_complex_script`** (removed in ffmpeg 8, the vendored build). The edit
+  engine and `stages/reel.py`'s `_maybe_script_filter` both follow this; a graph in a
+  file is only ever exercised by an oversized reel, so keep
+  `tests/test_reel_stage.py`'s real-ffmpeg test passing.
+
 ## Quick index — "I want to..."
 
 - ...add a new effect type → `clipbot/fxspec.py` (schema + filter builder)
@@ -2669,6 +3653,64 @@ Sections and the values worth knowing without opening the file:
   timeline/transcript techniques rather than including review.js wholesale)
   + a page route in `app.py` + a nav link from wherever makes sense
   (`workspace.html` for a per-workspace page).
+
+- ...make an edit (retiming, callouts, music, mastering) from clips of any
+  source → write a spec (`clipbot edit new` for a kill montage, else by hand to
+  `work/_edits/<name>/spec.json`), then `edit validate` -> `edit render --preview` ->
+  `edit render` -> `edit verify` -> `edit deliver`. Read `.claude/skills/clipbot-edit/`
+  first.
+- ...make a numbered variety roundup (cold open, chapters, end card) from moments you
+  have chosen → write a lineup `.json` (see `edittemplates.episode`) and run
+  `clipbot edit episode <name> lineup.json`; it snaps each cut into a pause
+  (`editcut.py`) and matches levels, then the usual validate -> preview -> verify ->
+  final -> deliver. `edit deliver` takes the title/description/credits from the
+  lineup's fields, so a title that is not chosen yet stays a placeholder.
+- ...caption an edit, or stop a cut splitting a word → `clipbot edit words <name>` (fetches
+  word timing, ~$0.006/min, lists the cuts that land inside a word; `edit episode --words`
+  moves them) then `clipbot edit captions <name>` (writes `captions.json`, which you edit),
+  and give the spec a `captions` block. `edit verify` then checks cuts-inside-words, strong
+  language in the first 30 s, and that the captions are on screen. Read `editwords.py`'s
+  docstring before touching the language/prompt settings.
+- ...tag a stream's audio (laughter, shouting, gunfire, music) or check whether a score can be trusted →
+  `clipbot events fetch-model` (once), `events scan --workspace W`, then `events check` (against the kill
+  record and chat laughs), `events peaks` (the strongest peaks with transcript) and `events tags --at S`
+  (what the model hears there). Read the events.py section for what was measured first.
+- ...add a freeze-zoom, a replay, an impact, a caption pop, or a whip / glitch / zoom-through transition →
+  a `beats` list on a lineup clip and a `transition` on a chapter (`clipbot edit beats` lists them),
+  the lineup's `beat_sfx` for sounds; read `rules/look.md` in the edit skill first; new moves go in
+  `clipbot/editbeats.py` (a function returning a fragment, in `_BEATS`) with a test that the spec takes it.
+- ...add an animated graphic (a title, a plate on a kill, an end card) → a composition in
+  `graphics/src/comps/<Id>.jsx` registered in `graphics/src/Root.jsx` with its default length and hit, the same
+  numbers in `editmotion.COMPS` (+ a line in `DOCS`), then a `motion` overlay in a spec (or a builder in
+  `edithud.py` for the HUD look). Draw stills first: `clipbot edit motion still ID --frame N --props FILE`, and
+  look at them over a real frame. Time everything against the `dur`/`hit` props, never in frames.
+- ...make a video in the TECK HIGHLIGHTS style (kill plates in the game's own words, numbered chapters, tags, a night-
+  in-numbers end card) → a lineup with `"look": "hl"` and an `hl` block (see `edithl.py` and "Motion graphics"); kills
+  must come from a `killfeed.json` scanned with `--game mw4` for the plates to carry medals.
+- ...make a video in the AFTER ACTION style (a mission-debrief montage with a range plate on every kill) →
+  a lineup with `"look": "hud"` (see `edithud.py` and "Motion graphics"), `clipbot library synth` once for its
+  sounds, then `edit episode` -> validate -> `render --preview` -> look at the frames -> final -> verify.
+- ...act on the user's notes about a render, or find out what changed between versions →
+  `clipbot edit review NAME list` (their comments, with clip + offset), the `clipbot-review` skill for the
+  procedure, `edit versions NAME --changes N` and `work/_edits/NAME/changelog.md` for the history; the page
+  is `/edits/NAME/review` in the dashboard.
+- ...add a new kind of edit template → `clipbot/edittemplates.py` (a pure function
+  returning a spec dict; validate it with `editspec.normalize` in a test and compile
+  it with `edittimeline.compile_timeline` + `pacing`) + a `--template` choice in
+  `editcli.py`.
+- ...add a new filter/effect to the edit engine → `editspec.py` (schema) +
+  `editfilters.py` (the builder, in the order documented there) +
+  `edittimeline.py` if it has a time-mapped position + a golden-string test and, if
+  it is a moving value, a numeric test in `tests/test_editfilters.py`.
+- ...read another game's kill feed → `data/windows_ocr.ps1` is generic;
+  `killfeed.py`'s row grammar (`observe`) and `LEFT_MARGIN`/`TOP_LABEL_Y`, and the
+  `killfeed.crop` setting, are Wardogs-specific. Run `scan` on a short range
+  (`--first/--last`) and check `killfeed_icons/` by eye before trusting the numbers.
+  **Look at frames first**: the MW4 work found that OCR could not read the popup at all,
+  that the first marker (the word KILL) counted medal lines as kills, and that the
+  scoreboard's per-match kill count is the cheapest ground truth there is. A new game is
+  a new profile (`GAMES`, a block in `settings.json`, a section in `killfeed.py` saying
+  what was measured), not an edit of the Wardogs path.
 
 ## Keeping this file honest
 

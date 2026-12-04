@@ -250,6 +250,79 @@ class TestSegmentArgv(unittest.TestCase):
         self.assertNotIn("-user_agent", argv)
 
 
+class TestSegmentArgvOverrides(unittest.TestCase):
+    """The edit engine asks for a short-GOP, lossless-audio segment; the defaults must
+    not move for everyone else (cut and compile fingerprint the whole argv)."""
+
+    def _argv(self, **kw):
+        return ytsegments.segment_argv("ffmpeg", _streams(), 100.0, 130.0, Path("out.mp4"), "libx264", "slow", 18, **kw)
+
+    def test_defaults_are_unchanged(self):
+        argv = self._argv()
+        self.assertEqual(argv[argv.index("-c:a"):argv.index("-c:a") + 4], ["-c:a", "aac", "-b:a", "160k"])
+        self.assertNotIn("-g", argv)
+
+    def test_audio_args_replace_the_aac_encode(self):
+        argv = self._argv(audio_args=["-c:a", "alac"])
+        self.assertIn("alac", argv)
+        self.assertNotIn("aac", argv)
+        self.assertNotIn("-b:a", argv)
+
+    def test_video_args_join_the_video_encode_before_the_output(self):
+        argv = self._argv(video_args=["-g", "15", "-keyint_min", "15"])
+        self.assertEqual(argv[argv.index("-g") + 1], "15")
+        self.assertLess(argv.index("-g"), argv.index("-movflags"))
+        self.assertGreater(argv.index("-g"), argv.index("-pix_fmt"))
+        self.assertEqual(argv[-1], "out.mp4")
+
+
+class TestDownloadVideoTrack(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Workspace.for_url(Path(self._tmp.name), YT_URL)
+        self.out = self.ws.root / "scratch" / "video.mp4"
+        self.settings = _settings()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _resolver(self):
+        r = ytsegments.StreamResolver(self.ws, self.settings)
+        patcher = mock.patch.object(ytsegments, "resolve_streams", return_value=_streams())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return r
+
+    def test_copies_the_picture_only_through_a_part_file(self):
+        seen = {}
+
+        def run(argv, total, progress, base, span, log_path, out_path, label=None):
+            seen["argv"], seen["out"] = argv, out_path
+            Path(out_path).write_bytes(b"video")
+
+        with mock.patch.object(ytsegments, "run_ffmpeg", side_effect=run):
+            result = ytsegments.download_video_track(self._resolver(), self.out, self.settings)
+        self.assertEqual(result, self.out)
+        self.assertEqual(self.out.read_bytes(), b"video")
+        self.assertTrue(str(seen["out"]).endswith(".part.mp4"))
+        self.assertFalse(Path(seen["out"]).exists())              # renamed into place
+        argv = seen["argv"]
+        self.assertIn("-an", argv)
+        self.assertEqual(argv[argv.index("-c") + 1], "copy")
+        self.assertIn("-request_size", argv)                       # bounded reads, or googlevideo throttles it
+
+    def test_a_failed_download_leaves_no_file(self):
+        def run(argv, total, progress, base, span, log_path, out_path, label=None):
+            Path(out_path).write_bytes(b"half")
+            raise StageError("ffmpeg failed")
+
+        with mock.patch.object(ytsegments, "run_ffmpeg", side_effect=run):
+            with self.assertRaises(StageError):
+                ytsegments.download_video_track(self._resolver(), self.out, self.settings)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(list(self.out.parent.glob("*.part.mp4")), [])
+
+
 class TestResolveStreams(unittest.TestCase):
     def _run(self, stdout="", returncode=0, stderr=""):
         proc = subprocess.CompletedProcess([], returncode, stdout, stderr)
@@ -320,6 +393,76 @@ class TestStreamResolver(unittest.TestCase):
         state = self.ws.read_state(); state.pop("url"); self.ws.write_state(state)
         with self.assertRaises(StageError):
             ytsegments.StreamResolver(self.ws, _settings()).get()
+
+
+class TestSourceHeightFloor(unittest.TestCase):
+    """A flaky player client once answered 640x360 for a video it had offered at 1080p60; the edit cut a
+    whole chapter from it. Under a floor that is a retry on another client, then a refusal."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Workspace.for_url(Path(self._tmp.name), YT_URL)
+        self.low = _streams("18", width=640, height=360, fps=30.0)
+        self.high = _streams("299+140", width=1920, height=1080, fps=60.0)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def resolver(self, answers, **kw):
+        """`answers` maps a client ("" = default) to what it returns; records which were asked."""
+        asked = []
+
+        def fake(url, settings, timeout=180, client=None):
+            asked.append(client)
+            a = answers[client if client is not None else (settings.get("download.youtube.player_client") or "")]
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+        r = ytsegments.StreamResolver(self.ws, kw.pop("settings", _settings()), min_height=kw.pop("min_height", 720))
+        return r, asked, mock.patch.object(ytsegments, "resolve_streams", side_effect=fake)
+
+    def test_a_small_answer_moves_on_to_a_client_that_meets_the_floor(self):
+        r, asked, patch = self.resolver({"": self.low, "web_embedded": self.high})
+        with patch:
+            s = r.get()
+        self.assertEqual(s.height, 1080)
+        self.assertEqual(asked, ["", "web_embedded"])
+
+    def test_the_configured_client_is_asked_first_then_the_default(self):
+        cfg = _settings()
+        cfg._data.setdefault("download", {}).setdefault("youtube", {})["player_client"] = "web_embedded"
+        r, asked, patch = self.resolver({"web_embedded": self.low, "": self.high}, settings=cfg)
+        with patch:
+            r.get()
+        self.assertEqual(asked, ["web_embedded", ""])
+
+    def test_nothing_meets_the_floor_is_a_refusal_naming_what_each_client_offered(self):
+        r, asked, patch = self.resolver({"": self.low, "web_embedded": self.low, "mweb": self.low})
+        with patch, self.assertRaises(StageError) as ctx:
+            r.get()
+        msg = str(ctx.exception)
+        self.assertIn("640x360", msg)
+        self.assertIn("web_embedded", msg)
+        self.assertIn("edit.min_source_height", msg)
+        self.assertEqual(asked, ["", "web_embedded", "mweb"])
+
+    def test_a_client_that_errors_is_skipped_not_fatal(self):
+        r, asked, patch = self.resolver({"": StageError("bot check"), "web_embedded": self.high})
+        with patch:
+            self.assertEqual(r.get().height, 1080)
+
+    def test_without_a_floor_the_first_answer_is_taken_as_before(self):
+        r, asked, patch = self.resolver({"": self.low}, min_height=0)
+        with patch:
+            self.assertEqual(r.get().height, 360)
+        self.assertEqual(asked, [None])                  # one call, no client override
+
+    def test_the_floor_does_not_ask_twice_when_the_first_answer_is_good(self):
+        r, asked, patch = self.resolver({"": self.high})
+        with patch:
+            r.get()
+        self.assertEqual(asked, [""])
 
 
 class TestFetchSegment(unittest.TestCase):

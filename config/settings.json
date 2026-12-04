@@ -8,7 +8,11 @@
     "ffmpeg": "ffmpeg-2026-07-30-git-2ae2413488-essentials_build/ffmpeg-2026-07-30-git-2ae2413488-essentials_build/bin/ffmpeg.exe",
     "ffprobe": "ffmpeg-2026-07-30-git-2ae2413488-essentials_build/ffmpeg-2026-07-30-git-2ae2413488-essentials_build/bin/ffprobe.exe",
     "yt_dlp": "yt-dlp",
-    "kick_dl": "kick-dl"
+    "kick_dl": "kick-dl",
+    "_comment_node": "Motion graphics (graphics/, Remotion) need Node 22+. This machine's PATH has Node 20, so the portable Node 22 unzipped under tools/ (gitignored) is used; a bare \"node\" works wherever PATH has a new enough one.",
+    "node": "tools/node-v22.23.4-win-x64/node.exe",
+    "_comment_chrome": "The browser Remotion drives to draw a frame. Remotion's own headless shell is downloaded on first use when this is null; a regular Chrome works (it is launched in new-headless mode), which is what avoids the download here.",
+    "chrome": "C:/Program Files/Google/Chrome/Application/chrome.exe"
   },
 
   "download": {
@@ -149,7 +153,10 @@
       "audio_bin_seconds": 5.0,
       "audio_z_threshold": 2.0,
       "chat_bin_seconds": 15.0,
-      "chat_z_threshold": 2.0
+      "chat_z_threshold": 2.0,
+      "_comment_events": "Also annotate the laughter and shouting peaks from the reaction map (events.json, `clipbot events scan`) as (laughter, 0.8) / (shouting, 0.6) when the stream has one; `events_min_p` is the lowest peak probability kept. OFF by default: on this channel's audio those scores did no better than loudness against the audience's own laughter (docs/edit-enhancements-plan.md 0.8), and a tag on a transcript line steers the model that picks clips. Gunfire is never listed: the kill record already knows.",
+      "events": false,
+      "events_min_p": 0.4
     }
   },
 
@@ -195,6 +202,67 @@
     "encoder": "libx264",
     "preset": "slow",
     "crf": 18
+  },
+
+  "killfeed": {
+    "_comment": "Kill-feed reader (`clipbot killfeed scan`): decodes the video at `fps` frames per second, crops the feed region, OCRs it with the built-in Windows OCR engine and records the kills that name `player`. Windows only; nothing leaves the machine. `crop` is W:H:X:Y in pixels of a 1280x720 frame - the default is Wardogs' feed, left-middle of the screen; a stream whose webcam sits over that area cannot be read. `scale` is the OCR upscale. YouTube's keyframes are ~6 s apart, so frames are decoded densely rather than seeking.",
+    "player": "Teck",
+    "fps": 1.0,
+    "scale": 3,
+    "crop": "620:230:0:440",
+    "_comment_confirm": "Also read the `KILL CONFIRMED` popup the game draws at the crosshair on every kill (centre of the screen, which no stream layout covers) and join it to the feed rows: a kill with a popup and no feed row is one a webcam hid. `confirm_crop` is X:Y:W:H as fractions of the frame, so it is resolution-independent.",
+    "confirm": true,
+    "confirm_crop": "0.335:0.65:0.33:0.15",
+    "chunk_seconds": 1800,
+    "game": "wardogs",
+    "_comment_mw4": "Call of Duty: Modern Warfare 4 (`--game mw4`, or set `game` above). The feed sits at the left edge and has no distance tag; `feed_crop` is X:Y:W:H as fractions of the frame. Every kill adds a `100 XP <skull>KILL` line to a stack at the crosshair; the skull is found by template matching (clipbot/data/mw4_skull_template.png) at `popup_fps` frames per second: `popup_threshold` is the match score that counts as a skull, `popup_gap` the seconds within which two sightings are one popup.",
+    "mw4": {
+      "feed_crop": "0.0:0.40:0.31:0.26",
+      "popup_fps": 6.0,
+      "popup_threshold": 0.7,
+      "popup_gap": 0.5
+    }
+  },
+
+  "moments": {
+    "_comment": "The moment engine (`clipbot moments ...`): kills -> arcs. `lead` seconds before the first kill, `tail` after the last; kills closer than `merge_gap` are one arc. These are a policy, not a detection: the audio does not mark where a firefight began (rate of sharp high-frequency onsets before a kill was 0.34/s, at random times 0.35/s over 70 known kills), so the contact sheet is what corrects them.",
+    "lead": 14.0,
+    "tail": 7.0,
+    "merge_gap": 16.0,
+    "_comment_voice": "Weight of the reaction map in an arc's score (x the strongest laughter/shouting probability inside it; needs events.json). 0 = off, which is where it stays until the score is shown to find funny moments on this channel's audio (it has not: docs/edit-enhancements-plan.md 0.8).",
+    "voice_weight": 0.0
+  },
+
+  "words": {
+    "_comment": "Word-level timing for the edit engine (`clipbot edit words`): only the windows an edit uses are transcribed again, with OpenAI whisper-1 (~$0.006/min, cached per workspace). Deliberately NOT transcribe.language: that pins Hindi, and on English speech inside a Hinglish stream Hindi-forced returned Devanagari nonsense (and 'Like share and subscribe' over loud game audio). `language` null = auto-detect; `prompt` is a short Roman-script Hinglish line that makes the recogniser write Hindi the way people type it. An empty prompt sends none. Changing any of these refetches the windows.",
+    "model": "whisper-1",
+    "language": null,
+    "prompt": "Yaar bhai, wait wait, ye kya ho gaya? Chal na, main reposition karta hoon. Oh my god, kya baat hai!"
+  },
+
+  "events": {
+    "_comment": "The reaction map (`clipbot events scan`): the PANNs Cnn14_16k audio tagger over a workspace's audio.wav -> events.json (laughter, shouting, gunfire, explosion, cheering, music, speech, silence per second). Opt-in; needs PyTorch and a 359 MB checkpoint from `clipbot events fetch-model` (zenodo.org, MD5-pinned). `model_file` overrides where the checkpoint lives (default <work_root>/_cache/models/panns/); `threads` 0 = torch's default. A score is a probability from a model trained on ten-second YouTube clips, not a measurement of Hinglish commentary over a game's mix: see docs/edit-enhancements-plan.md section 0.8 for how far it was found to be trustworthy.",
+    "model_file": null,
+    "threads": 0
+  },
+
+  "captions": {
+    "_comment": "On-screen Hinglish subtitles for an edit (`clipbot edit captions`): the model writes short chunks over a clip's recognised words and rates each with `conf`; a cue under `min_confidence` is kept in captions.json with off: true and not drawn - a wrong subtitle is worse than none. `concurrency` is parallel model calls (one per clip).",
+    "model": "claude-sonnet-5-5",
+    "min_confidence": 0.6,
+    "concurrency": 4
+  },
+
+  "edit": {
+    "_comment": "The edit engine (`clipbot edit ...`): multi-source timelines with retiming, camera moves, grade, overlays, transitions, music/SFX and loudness mastering. Output goes to work/_edits/<name>/; source segments are cached in work/_cache/edit/ and shared between edits.",
+    "_comment_segment_pad": "Seconds of extra footage cut either side of each clip's [in, out] so a retimed or zoomed move never runs out of picture at its edges.",
+    "segment_pad": 0.6,
+    "_comment_min_source_height": "Refuse (after trying other YouTube player clients) to cut an edit from a YouTube source that only resolves below this many pixels of height. 0 turns the floor off. A flaky client once answered 640x360 and a whole chapter came out blurry.",
+    "min_source_height": 720,
+    "_comment_safe_framing": "Find the stream's webcam box in each clip that zooms or carries an overlay, keep it inside every camera move's window and move overlays off it. false renders the camera as authored.",
+    "safe_framing": true,
+    "_comment_thumbs": "Thumbnail candidates per delivery package.",
+    "thumbnails": 3
   },
 
   "reel": {
